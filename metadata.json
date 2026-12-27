@@ -1,0 +1,6 @@
+{
+  "name": "Cadence",
+  "description": "Desktop-class karaoke creation studio for AI lyric synchronization, vocal stem separation, millisecond timeline editing, and high-resolution YouTube video export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
