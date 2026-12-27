@@ -1,9 +1,12 @@
 import {
-  RESOLUTION_DIMENSIONS,
+  getExportDimensions,
+  type BrandingSettings,
   type ExportSettings,
   type LyricStanza,
   type LyricStyle,
   type MixerSettings,
+  type OverlayTextItem,
+  type TrackStates,
 } from "../types/karaoke";
 import { encodeWavBlob } from "./audioSeparation";
 import { renderKaraokeFrame } from "./canvasRenderer";
@@ -20,81 +23,119 @@ export interface ExportJobParams {
   songArtist: string;
   backdropImage: HTMLImageElement | null;
   backdropVideo: HTMLVideoElement | null;
+  logoImage?: HTMLImageElement | null;
+  branding?: BrandingSettings;
+  overlays?: OverlayTextItem[];
+  trackStates?: TrackStates;
   onProgress: (progress: number, statusLabel: string) => void;
   signal: AbortSignal;
+}
+
+export interface SupportedFormatOption {
+  id: "webm_vp9" | "webm_vp8" | "mp4_h264" | "webm";
+  label: string;
+  mimeType: string;
+  extension: "mp4" | "webm";
+}
+
+export function getSupportedExportFormats(): SupportedFormatOption[] {
+  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
+    return [{ id: "webm", label: "WebM (Browser Default)", mimeType: "video/webm", extension: "webm" }];
+  }
+  const list: SupportedFormatOption[] = [];
+  if (MediaRecorder.isTypeSupported("video/webm;codecs=vp9,opus")) {
+    list.push({ id: "webm_vp9", label: "WebM · VP9 + Opus", mimeType: "video/webm;codecs=vp9,opus", extension: "webm" });
+  }
+  if (MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus")) {
+    list.push({ id: "webm_vp8", label: "WebM · VP8 + Opus", mimeType: "video/webm;codecs=vp8,opus", extension: "webm" });
+  }
+  if (MediaRecorder.isTypeSupported("video/mp4;codecs=avc1.42E01E,mp4a.40.2")) {
+    list.push({ id: "mp4_h264", label: "MP4 · H.264 + AAC", mimeType: "video/mp4;codecs=avc1.42E01E,mp4a.40.2", extension: "mp4" });
+  } else if (MediaRecorder.isTypeSupported("video/mp4")) {
+    list.push({ id: "mp4_h264", label: "MP4 (Browser Native)", mimeType: "video/mp4", extension: "mp4" });
+  }
+  if (list.length === 0) {
+    list.push({ id: "webm", label: "WebM (Browser Default)", mimeType: "video/webm", extension: "webm" });
+  }
+  return list;
 }
 
 export function selectSupportedVideoMime(preferred: "auto" | "mp4" | "webm"): {
   mimeType: string;
   extension: "mp4" | "webm";
 } {
-  const mp4Candidates = [
-    "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
-    "video/mp4;codecs=avc1,mp4a.40.2",
-    "video/mp4",
-  ];
-  const webmCandidates = [
-    "video/webm;codecs=vp9,opus",
-    "video/webm;codecs=vp8,opus",
-    "video/webm",
-  ];
-
-  const candidates =
-    preferred === "mp4"
-      ? [...mp4Candidates, ...webmCandidates]
-      : preferred === "webm"
-      ? [...webmCandidates, ...mp4Candidates]
-      : [...webmCandidates, ...mp4Candidates];
-
-  if (typeof MediaRecorder !== "undefined" && typeof MediaRecorder.isTypeSupported === "function") {
-    for (const mime of candidates) {
-      if (MediaRecorder.isTypeSupported(mime)) {
-        return { mimeType: mime, extension: mime.startsWith("video/mp4") ? "mp4" : "webm" };
-      }
-    }
+  const formats = getSupportedExportFormats();
+  if (preferred === "mp4") {
+    const mp4 = formats.find((f) => f.extension === "mp4");
+    if (mp4) return { mimeType: mp4.mimeType, extension: "mp4" };
   }
-  return { mimeType: "video/webm", extension: "webm" };
+  if (preferred === "webm") {
+    const webm = formats.find((f) => f.extension === "webm");
+    if (webm) return { mimeType: webm.mimeType, extension: "webm" };
+  }
+  return { mimeType: formats[0].mimeType, extension: formats[0].extension };
 }
 
 /**
- * Renders the exact high-res mixed audio track offline (Instrumental + Guide Vocal % + Background Music Bed).
- * Returns a stereo 16-bit WAV Blob ready for direct download.
+ * Renders the exact high-res mixed audio track offline (Instrumental + Guide Vocal % + Background Music Bed)
+ * respecting trimStartMs, trimEndMs, fadeInSec, fadeOutSec, and trackStates visibility.
  */
 export async function renderMixedAudioBuffer(
   instrumental: AudioBuffer,
   vocalGuide: AudioBuffer,
   bgm: AudioBuffer | null,
-  mixer: MixerSettings
+  mixer: MixerSettings,
+  trackStates?: TrackStates
 ): Promise<AudioBuffer> {
   const sampleRate = instrumental.sampleRate;
-  const length = instrumental.length;
+  const fullDurSec = instrumental.duration;
+  const trimStartSec = Math.max(0, Math.min(fullDurSec - 0.5, (mixer.trimStartMs || 0) / 1000));
+  const trimEndSec =
+    mixer.trimEndMs && mixer.trimEndMs > (mixer.trimStartMs || 0) + 500
+      ? Math.min(fullDurSec, mixer.trimEndMs / 1000)
+      : fullDurSec;
+  const length = Math.max(sampleRate, Math.floor((trimEndSec - trimStartSec) * sampleRate));
   const durationSec = length / sampleRate;
   const ctx = new OfflineAudioContext(2, length, sampleRate);
 
   const master = ctx.createGain();
-  master.gain.value = mixer.masterVolume;
+  const baseMaster = mixer.masterVolume;
+  const mFadeIn = Math.max(0, mixer.fadeInSec || 0);
+  const mFadeOut = Math.max(0, mixer.fadeOutSec || 0);
+  if (mFadeIn > 0.05) {
+    master.gain.setValueAtTime(0.0001, 0);
+    master.gain.linearRampToValueAtTime(baseMaster, Math.min(durationSec, mFadeIn));
+  } else {
+    master.gain.setValueAtTime(baseMaster, 0);
+  }
+  if (mFadeOut > 0.05 && durationSec - mFadeOut > mFadeIn) {
+    master.gain.setValueAtTime(baseMaster, durationSec - mFadeOut);
+    master.gain.linearRampToValueAtTime(0.0001, durationSec);
+  }
   master.connect(ctx.destination);
 
-  // Instrumental stem
-  const instGain = ctx.createGain();
-  instGain.gain.value = mixer.instrumentalMuted || mixer.vocalSolo ? 0 : mixer.instrumentalVolume;
-  const instSrc = ctx.createBufferSource();
-  instSrc.buffer = instrumental;
-  instSrc.connect(instGain);
-  instGain.connect(master);
-  instSrc.start(0);
+  const audioTrackOn = trackStates ? trackStates.audio.visible : true;
+  const bgmTrackOn = trackStates ? trackStates.bgm.visible : true;
 
-  // Guide vocal stem (0-100%)
-  const vocGain = ctx.createGain();
-  vocGain.gain.value = mixer.vocalSolo ? 1.0 : mixer.guideVocalPercent / 100;
-  const vocSrc = ctx.createBufferSource();
-  vocSrc.buffer = vocalGuide;
-  vocSrc.connect(vocGain);
-  vocGain.connect(master);
-  vocSrc.start(0);
+  if (audioTrackOn) {
+    const instGain = ctx.createGain();
+    instGain.gain.value = mixer.instrumentalMuted || mixer.vocalSolo ? 0 : mixer.instrumentalVolume;
+    const instSrc = ctx.createBufferSource();
+    instSrc.buffer = instrumental;
+    instSrc.connect(instGain);
+    instGain.connect(master);
+    instSrc.start(0, trimStartSec, durationSec);
 
-  // Optional background music bed
-  if (bgm && !mixer.bgmMuted && !mixer.vocalSolo && mixer.bgmVolume > 0.001) {
+    const vocGain = ctx.createGain();
+    vocGain.gain.value = mixer.vocalSolo ? 1.0 : mixer.guideVocalPercent / 100;
+    const vocSrc = ctx.createBufferSource();
+    vocSrc.buffer = vocalGuide;
+    vocSrc.connect(vocGain);
+    vocGain.connect(master);
+    vocSrc.start(0, trimStartSec, durationSec);
+  }
+
+  if (bgmTrackOn && bgm && !mixer.bgmMuted && !mixer.vocalSolo && mixer.bgmVolume > 0.001) {
     const bgmGain = ctx.createGain();
     const startSec = Math.max(0, mixer.bgmOffsetMs / 1000);
     const fadeIn = Math.max(0.01, mixer.bgmFadeInSec);
@@ -125,16 +166,13 @@ export async function exportMixedWav(
   instrumental: AudioBuffer,
   vocalGuide: AudioBuffer,
   bgm: AudioBuffer | null,
-  mixer: MixerSettings
+  mixer: MixerSettings,
+  trackStates?: TrackStates
 ): Promise<Blob> {
-  const mixed = await renderMixedAudioBuffer(instrumental, vocalGuide, bgm, mixer);
+  const mixed = await renderMixedAudioBuffer(instrumental, vocalGuide, bgm, mixer, trackStates);
   return encodeWavBlob(mixed);
 }
 
-/**
- * Exports a high-bitrate YouTube-ready video by rendering the exact HTML5 Canvas at target resolution
- * and recording both video + real-time mixed audio stream through MediaRecorder.
- */
 export async function exportKaraokeVideo(params: ExportJobParams): Promise<{
   blob: Blob;
   extension: "mp4" | "webm";
@@ -152,26 +190,30 @@ export async function exportKaraokeVideo(params: ExportJobParams): Promise<{
     songArtist,
     backdropImage,
     backdropVideo,
+    logoImage,
+    branding,
+    overlays,
+    trackStates,
     onProgress,
     signal,
   } = params;
 
-  // Ensure fonts are loaded before rendering crisp text frames
   if (typeof document !== "undefined" && document.fonts?.ready) {
     await document.fonts.ready;
   }
 
-  onProgress(2, "Mixing high-resolution audio stems");
+  onProgress(2, "Mixing audio stems offline");
   const mixedBuffer = await renderMixedAudioBuffer(
     instrumentalBuffer,
     vocalGuideBuffer,
     bgmBuffer,
-    mixer
+    mixer,
+    trackStates
   );
 
   if (signal.aborted) throw new Error("Export cancelled.");
 
-  const dims = RESOLUTION_DIMENSIONS[exportSettings.resolution];
+  const dims = getExportDimensions(exportSettings);
   const offscreen = document.createElement("canvas");
   offscreen.width = dims.width;
   offscreen.height = dims.height;
@@ -201,9 +243,10 @@ export async function exportKaraokeVideo(params: ExportJobParams): Promise<{
   const recorder = new MediaRecorder(combinedStream, {
     mimeType,
     videoBitsPerSecond: exportSettings.qualityMbps * 1_000_000,
-    audioBitsPerSecond: 256_000,
+    audioBitsPerSecond: (exportSettings.audioKbps || 256) * 1000,
   });
 
+  const trimOffsetMs = Math.max(0, mixer.trimStartMs || 0);
   const durationMs = mixedBuffer.duration * 1000;
   let rafId = 0;
   let finished = false;
@@ -215,7 +258,7 @@ export async function exportKaraokeVideo(params: ExportJobParams): Promise<{
     try {
       audioSrc.stop();
     } catch {
-      // ignore if already stopped
+      // ignore
     }
     try {
       if (backdropVideo) backdropVideo.pause();
@@ -253,28 +296,31 @@ export async function exportKaraokeVideo(params: ExportJobParams): Promise<{
         resolve({ blob, extension, mimeType });
       };
 
-      // Reset custom video backdrop if present
       if (backdropVideo) {
         try {
-          backdropVideo.currentTime = 0;
+          backdropVideo.currentTime = trimOffsetMs / 1000;
           backdropVideo.play().catch(() => {});
         } catch {
           // ignore
         }
       }
 
-      // Draw initial frame before starting recorder
       renderKaraokeFrame(ctx, dims.width, dims.height, {
-        timeMs: 0,
-        durationMs,
+        timeMs: trimOffsetMs,
+        durationMs: instrumentalBuffer.duration * 1000,
         stanzas,
         style,
         songTitle,
         songArtist,
         backdropImage,
         backdropVideo,
+        logoImage,
+        branding,
+        overlays,
+        trackStates,
         spectrumData: spectrum,
         audioEnergy: 0,
+        drawSafeGuides: false,
       });
 
       const startTime = audioCtx.currentTime + 0.08;
@@ -290,20 +336,25 @@ export async function exportKaraokeVideo(params: ExportJobParams): Promise<{
         energy /= 16 * 255;
 
         renderKaraokeFrame(ctx, dims.width, dims.height, {
-          timeMs: Math.min(durationMs, elapsedMs),
-          durationMs,
+          timeMs: trimOffsetMs + Math.min(durationMs, elapsedMs),
+          durationMs: instrumentalBuffer.duration * 1000,
           stanzas,
           style,
           songTitle,
           songArtist,
           backdropImage,
           backdropVideo,
+          logoImage,
+          branding,
+          overlays,
+          trackStates,
           spectrumData: spectrum,
           audioEnergy: energy,
+          drawSafeGuides: false,
         });
 
         const pct = Math.min(99, Math.round(4 + (elapsedMs / durationMs) * 95));
-        onProgress(pct, `Rendering ${dims.tag} @ ${exportSettings.fps}fps`);
+        onProgress(pct, `Encoding ${dims.tag} @ ${exportSettings.fps}fps`);
 
         if (elapsedMs >= durationMs + 120) {
           stopAll();

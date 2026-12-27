@@ -1,4 +1,25 @@
-export type StudioTab = "edit" | "audio" | "style" | "export";
+export type LeftToolId =
+  | "media"
+  | "audio"
+  | "lyrics"
+  | "text"
+  | "templates"
+  | "backgrounds"
+  | "effects"
+  | "branding"
+  | "settings";
+
+export type InspectorTabId = "style" | "transform" | "animation" | "effects";
+
+export type SelectedElementType =
+  | "lyrics"
+  | "background"
+  | "watermark"
+  | "intro"
+  | "outro"
+  | "overlay"
+  | "audio"
+  | "bgm";
 
 export type SeparationMode =
   | "adaptive_spectral"
@@ -7,13 +28,36 @@ export type SeparationMode =
   | "acoustic_pocket"
   | "original";
 
-export type HighlightMode = "sweep" | "word" | "line";
+export type HighlightMode =
+  | "sweep"
+  | "word"
+  | "line"
+  | "bounce"
+  | "underline"
+  | "gradient"
+  | "neon"
+  | "fade"
+  | "scale"
+  | "dual";
+
 export type TransitionMode = "slide" | "fade" | "rise";
+export type AnimationEasing = "smooth" | "linear" | "snappy";
 export type TextAlignMode = "center" | "left";
-export type AspectRatioPreset = "16:9" | "9:16" | "1:1";
-export type ResolutionPreset = "1080p" | "1440p" | "4k" | "shorts" | "instagram_post";
-export type BackgroundType = "preset" | "gradient" | "custom_image" | "custom_video";
+export type PositionPreset = "top" | "center" | "bottom" | "lower_third" | "custom";
+export type AspectRatioPreset = "16:9" | "9:16" | "1:1" | "4:5" | "custom";
+export type ResolutionPreset =
+  | "720p"
+  | "1080p"
+  | "1440p"
+  | "4k"
+  | "shorts"
+  | "instagram_post"
+  | "instagram_portrait"
+  | "custom";
+
+export type BackgroundType = "preset" | "solid" | "gradient" | "custom_image" | "custom_video";
 export type SingerRole = "male" | "female" | "duet" | "custom";
+export type PreviewQuality = "draft" | "hd";
 
 export interface SingerStylePreset {
   label: string;
@@ -34,6 +78,8 @@ export interface LyricLine {
   startMs: number;
   endMs: number;
   words: SyncWord[];
+  /** Distinguishes genuine word-level timing (AI/enhanced LRC) from estimated line-level timing */
+  timingPrecision?: "word" | "line";
 }
 
 export interface LyricStanza {
@@ -46,62 +92,164 @@ export interface LyricStanza {
   lines: LyricLine[];
 }
 
+export interface OverlayTextItem {
+  id: string;
+  text: string;
+  xPercent: number; // 0-100
+  yPercent: number; // 0-100
+  startMs: number;
+  endMs: number;
+  fontFamily: string;
+  fontSize: number;
+  fontWeight: number;
+  color: string;
+  opacity: number;
+  backgroundBox: boolean;
+  boxColor: string;
+}
+
+export interface BrandingSettings {
+  channelName: string;
+  logoDataUrl: string | null;
+  watermarkText: string;
+  watermarkPosition: "top_left" | "top_right" | "bottom_left" | "bottom_right";
+  watermarkScale: number; // 0.5 to 2.0
+  watermarkOpacity: number; // 0 to 1
+  watermarkAlwaysOn: boolean;
+  introEnabled: boolean;
+  introDurationSec: number;
+  introTitle: string;
+  introSubtitle: string;
+  outroEnabled: boolean;
+  outroDurationSec: number;
+  outroTitle: string;
+  outroCredits: string;
+  showSubscribeCta: boolean;
+  brandColor: string;
+  brandFont: string;
+}
+
+export interface TrackState {
+  visible: boolean;
+  locked: boolean;
+}
+
+export interface TrackStates {
+  intro: TrackState;
+  watermark: TrackState;
+  overlay: TrackState;
+  lyrics: TrackState;
+  background: TrackState;
+  audio: TrackState;
+  bgm: TrackState;
+}
+
 export interface LyricStyle {
   fontFamily: string;
-  fontSize: number; // Base px on 1920x1080 reference height
+  fontSize: number; // Reference px at 1080p height
   fontWeight: number;
-  activeColor: string;
-  inactiveColor: string;
-  nextStanzaColor: string;
-  outlineColor: string;
-  outlineWidth: number;
-  glowStrength: number;
+  letterSpacing: number; // px
   lineSpacing: number;
   stanzaGap: number;
   align: TextAlignMode;
-  verticalOffset: number; // -20 to +20 (% of canvas height)
+  positionPreset: PositionPreset;
+  horizontalOffset: number; // -40 to +40 (%)
+  verticalOffset: number; // -40 to +40 (%)
+  opacity: number; // 0 to 1
+
+  // Colors & Text Styling
+  activeColor: string;
+  secondaryHighlightColor: string; // Used for gradient progression / gradient text
+  inactiveColor: string;
+  completedColor: string;
+  nextStanzaColor: string;
+  useGradientText: boolean;
+  outlineColor: string;
+  outlineWidth: number;
+  shadowColor: string;
+  shadowBlur: number;
+  shadowOffsetY: number;
+  glowStrength: number;
+  textContainerEnabled: boolean;
+  textContainerColor: string;
+  textContainerOpacity: number;
+  textContainerRadius: number;
+
+  // Animation & Karaoke Highlighting
   highlightMode: HighlightMode;
   transitionMode: TransitionMode;
+  animationDurationMs: number;
+  animationEasing: AnimationEasing;
   showCountdown: boolean;
-  countdownSeconds: number; // 4-to-1 by default
+  countdownSeconds: number;
   showInterlude: boolean;
-  interludeThresholdSec: number; // Minimum gap between stanzas to display interlude
+  interludeThresholdSec: number;
   interludeLabel: string;
   showSingerTag: boolean;
   autoFitSafeZone: boolean;
   showSafeZoneGuides: boolean;
+  showAlignmentGuides: boolean;
+
   singerPresets: Record<"male" | "female" | "duet", SingerStylePreset>;
+
+  // Header
   showSongHeader: boolean;
   songHeaderMode: "intro" | "always" | "off";
-  showVisualizer: boolean;
-  visualizerStyle: "bars" | "pulse";
-  showParticles: boolean;
+
+  // Background & Visual Effects
   backgroundType: BackgroundType;
   backdropId: string;
+  solidColor: string;
   gradientId: string;
-  backdropDim: number; // 0 to 0.85
-  backdropBlur: number; // 0 to 20
+  gradientFrom: string;
+  gradientTo: string;
+  backdropDim: number;
+  backdropBlur: number;
+  backdropOpacity: number;
+  backdropScale: number;
   kenBurns: boolean;
+  showVisualizer: boolean;
+  visualizerStyle: "bars" | "pulse";
+  visualizerIntensity: number; // 0.3 to 1.8
+  showParticles: boolean;
+  particleIntensity: number; // 0.2 to 1.6
+  particleSpeed: number; // 0.3 to 2.0
+  showBokeh: boolean;
+  bokehIntensity: number; // 0 to 1
+  cinematicLighting: boolean;
+  vignetteStrength: number; // 0 to 0.9
+  filmGrain: number; // 0 to 0.35
+  colorOverlay: string;
+  colorOverlayOpacity: number; // 0 to 0.6
 }
 
 export interface MixerSettings {
-  instrumentalVolume: number; // 0 to 1.5
-  guideVocalPercent: number; // 0 to 100
+  instrumentalVolume: number;
+  guideVocalPercent: number;
   instrumentalMuted: boolean;
   vocalSolo: boolean;
-  bgmVolume: number; // 0 to 1.2
+  fadeInSec: number;
+  fadeOutSec: number;
+  bgmVolume: number;
   bgmMuted: boolean;
   bgmOffsetMs: number;
   bgmLoop: boolean;
   bgmFadeInSec: number;
   bgmFadeOutSec: number;
-  masterVolume: number; // 0 to 1.2
+  masterVolume: number;
+  playbackRate: number;
+  trimStartMs: number;
+  trimEndMs: number;
 }
 
 export interface ExportSettings {
+  filename: string;
   resolution: ResolutionPreset;
+  customWidth: number;
+  customHeight: number;
   fps: 30 | 60;
   qualityMbps: number;
+  audioKbps: 128 | 192 | 256 | 320;
   preferredFormat: "auto" | "mp4" | "webm";
 }
 
@@ -125,6 +273,49 @@ export interface SeparationModeMeta {
   name: string;
   summary: string;
   bestFor: string;
+}
+
+export interface ProjectAsset {
+  id: string;
+  name: string;
+  kind: "audio" | "image" | "video" | "logo";
+  url: string;
+  sizeBytes: number;
+  addedAt: number;
+}
+
+export interface SavedTemplate {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  accent: string;
+  bgPreview: string;
+  sampleLine: string;
+  recommendedAspect?: ResolutionPreset;
+  isCustom?: boolean;
+  stylePatch: Partial<LyricStyle>;
+}
+
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  songTitle: string;
+  songArtist: string;
+  durationMs: number;
+  aspect: AspectRatioPreset;
+  resolution: ResolutionPreset;
+  status: "draft" | "exported";
+  lastModified: number;
+  thumbnailSrc?: string;
+  accentColor: string;
+  rawLyrics: string;
+  stanzas: LyricStanza[];
+  overlays: OverlayTextItem[];
+  style: LyricStyle;
+  branding: BrandingSettings;
+  mixer: MixerSettings;
+  exportSettings: ExportSettings;
 }
 
 export const SEPARATION_MODES: SeparationModeMeta[] = [
@@ -188,14 +379,15 @@ export const GENERATED_BACKDROPS: BackdropOption[] = [
 ];
 
 export const GRADIENT_PRESETS: GradientOption[] = [
-  { id: "obsidian_amber", name: "Obsidian Amber", from: "#09090b", via: "#1c140d", to: "#09090b" },
+  { id: "obsidian_violet", name: "Obsidian Violet", from: "#0d0f15", via: "#1e1635", to: "#0d0f15" },
   { id: "midnight_slate", name: "Midnight Slate", from: "#060913", via: "#111827", to: "#090d16" },
+  { id: "obsidian_amber", name: "Warm Amber", from: "#09090b", via: "#1c140d", to: "#09090b" },
   { id: "velvet_crimson", name: "Velvet Dusk", from: "#10080a", via: "#271115", to: "#0b090c" },
   { id: "forest_night", name: "Deep Pine", from: "#060d0b", via: "#11221c", to: "#070b0a" },
-  { id: "pure_matte", name: "Studio Matte", from: "#0d0d10", via: "#16161b", to: "#0d0d10" },
 ];
 
 export const LYRIC_FONTS = [
+  { label: "Inter", value: "Inter" },
   { label: "Outfit", value: "Outfit" },
   { label: "Plus Jakarta Sans", value: "Plus Jakarta Sans" },
   { label: "Manrope", value: "Manrope" },
@@ -206,22 +398,84 @@ export const LYRIC_FONTS = [
   { label: "Oswald", value: "Oswald" },
 ];
 
+export const HIGHLIGHT_PRESETS: Array<{ id: HighlightMode; label: string; summary: string }> = [
+  { id: "sweep", label: "Classic Sweep", summary: "Left-to-right karaoke fill" },
+  { id: "word", label: "Word Change", summary: "Word-by-word color switch" },
+  { id: "line", label: "Line Highlight", summary: "Full active line glow" },
+  { id: "bounce", label: "Bounce Marker", summary: "Moving dot over active word" },
+  { id: "underline", label: "Underline", summary: "Animated progress bar below text" },
+  { id: "gradient", label: "Gradient Flow", summary: "Two-tone gradient wipe" },
+  { id: "neon", label: "Neon Glow", summary: "High-energy luminous highlight" },
+  { id: "fade", label: "Fade Reveal", summary: "Soft crossfade word reveal" },
+  { id: "scale", label: "Word Scale", summary: "Gentle active word pop" },
+  { id: "dual", label: "Dual Line", summary: "Balanced two-stanza contrast" },
+];
+
+export const DEFAULT_BRANDING: BrandingSettings = {
+  channelName: "Cadence Lyrics",
+  logoDataUrl: null,
+  watermarkText: "",
+  watermarkPosition: "bottom_right",
+  watermarkScale: 1,
+  watermarkOpacity: 0.72,
+  watermarkAlwaysOn: true,
+  introEnabled: false,
+  introDurationSec: 3.5,
+  introTitle: "",
+  introSubtitle: "Official Karaoke Version",
+  outroEnabled: false,
+  outroDurationSec: 4,
+  outroTitle: "Thanks for singing along",
+  outroCredits: "Produced in Cadence Studio",
+  showSubscribeCta: true,
+  brandColor: "#8b5cf6",
+  brandFont: "Outfit",
+};
+
+export const DEFAULT_TRACK_STATES: TrackStates = {
+  intro: { visible: true, locked: false },
+  watermark: { visible: true, locked: false },
+  overlay: { visible: true, locked: false },
+  lyrics: { visible: true, locked: false },
+  background: { visible: true, locked: false },
+  audio: { visible: true, locked: false },
+  bgm: { visible: true, locked: false },
+};
+
 export const DEFAULT_STYLE: LyricStyle = {
   fontFamily: "Outfit",
   fontSize: 66,
   fontWeight: 700,
-  activeColor: "#fbbf24",
-  inactiveColor: "#f4f4f5",
+  letterSpacing: 0,
+  lineSpacing: 1.32,
+  stanzaGap: 76,
+  align: "center",
+  positionPreset: "center",
+  horizontalOffset: 0,
+  verticalOffset: 2,
+  opacity: 1,
+
+  activeColor: "#a78bfa",
+  secondaryHighlightColor: "#34d399",
+  inactiveColor: "#f8fafc",
+  completedColor: "#a78bfa",
   nextStanzaColor: "#a1a1aa",
+  useGradientText: false,
   outlineColor: "#000000",
   outlineWidth: 3,
+  shadowColor: "rgba(0,0,0,0.7)",
+  shadowBlur: 14,
+  shadowOffsetY: 3,
   glowStrength: 18,
-  lineSpacing: 1.32,
-  stanzaGap: 78,
-  align: "center",
-  verticalOffset: 2,
+  textContainerEnabled: false,
+  textContainerColor: "#0d0f15",
+  textContainerOpacity: 0.55,
+  textContainerRadius: 16,
+
   highlightMode: "sweep",
   transitionMode: "slide",
+  animationDurationMs: 520,
+  animationEasing: "smooth",
   showCountdown: true,
   countdownSeconds: 4,
   showInterlude: true,
@@ -230,6 +484,7 @@ export const DEFAULT_STYLE: LyricStyle = {
   showSingerTag: true,
   autoFitSafeZone: true,
   showSafeZoneGuides: true,
+  showAlignmentGuides: true,
   singerPresets: {
     male: {
       label: "Male",
@@ -245,22 +500,38 @@ export const DEFAULT_STYLE: LyricStyle = {
     },
     duet: {
       label: "Together",
-      activeColor: "#fbbf24",
-      inactiveColor: "#fefce8",
+      activeColor: "#a78bfa",
+      inactiveColor: "#f8fafc",
       fontFamily: "Plus Jakarta Sans",
     },
   },
   showSongHeader: true,
   songHeaderMode: "intro",
-  showVisualizer: true,
-  visualizerStyle: "bars",
-  showParticles: true,
+
   backgroundType: "preset",
   backdropId: "midnight_stage",
-  gradientId: "obsidian_amber",
+  solidColor: "#0d0f15",
+  gradientId: "obsidian_violet",
+  gradientFrom: "#0d0f15",
+  gradientTo: "#1e1635",
   backdropDim: 0.48,
   backdropBlur: 1,
+  backdropOpacity: 1,
+  backdropScale: 1,
   kenBurns: true,
+  showVisualizer: true,
+  visualizerStyle: "bars",
+  visualizerIntensity: 1.0,
+  showParticles: true,
+  particleIntensity: 0.9,
+  particleSpeed: 1.0,
+  showBokeh: false,
+  bokehIntensity: 0.45,
+  cinematicLighting: true,
+  vignetteStrength: 0.48,
+  filmGrain: 0,
+  colorOverlay: "#8b5cf6",
+  colorOverlayOpacity: 0,
 };
 
 export const DEFAULT_MIXER: MixerSettings = {
@@ -268,6 +539,8 @@ export const DEFAULT_MIXER: MixerSettings = {
   guideVocalPercent: 12,
   instrumentalMuted: false,
   vocalSolo: false,
+  fadeInSec: 0,
+  fadeOutSec: 0,
   bgmVolume: 0.35,
   bgmMuted: false,
   bgmOffsetMs: 0,
@@ -275,12 +548,19 @@ export const DEFAULT_MIXER: MixerSettings = {
   bgmFadeInSec: 1.5,
   bgmFadeOutSec: 2.5,
   masterVolume: 1.0,
+  playbackRate: 1.0,
+  trimStartMs: 0,
+  trimEndMs: 0,
 };
 
 export const DEFAULT_EXPORT: ExportSettings = {
+  filename: "cadence-karaoke",
   resolution: "1080p",
+  customWidth: 1920,
+  customHeight: 1080,
   fps: 60,
   qualityMbps: 16,
+  audioKbps: 256,
   preferredFormat: "auto",
 };
 
@@ -288,7 +568,7 @@ export const RESOLUTION_DIMENSIONS: Record<
   ResolutionPreset,
   {
     label: string;
-    platform: "YouTube" | "Instagram";
+    platform: "YouTube" | "Instagram" | "Custom";
     tag: string;
     width: number;
     height: number;
@@ -297,15 +577,25 @@ export const RESOLUTION_DIMENSIONS: Record<
     description: string;
   }
 > = {
+  "720p": {
+    label: "YouTube 720p HD",
+    platform: "YouTube",
+    tag: "1280×720",
+    width: 1280,
+    height: 720,
+    aspect: "16:9",
+    recommendedMbps: 10,
+    description: "Fast draft landscape export",
+  },
   "1080p": {
-    label: "YouTube 1080p HD",
+    label: "YouTube Standard",
     platform: "YouTube",
     tag: "1920×1080",
     width: 1920,
     height: 1080,
     aspect: "16:9",
     recommendedMbps: 16,
-    description: "Standard widescreen lyric video",
+    description: "Full HD widescreen lyric video",
   },
   "1440p": {
     label: "YouTube 1440p QHD",
@@ -328,7 +618,7 @@ export const RESOLUTION_DIMENSIONS: Record<
     description: "Ultra-crisp broadcast export",
   },
   shorts: {
-    label: "Instagram Reels",
+    label: "Instagram Reels / Shorts",
     platform: "Instagram",
     tag: "1080×1920",
     width: 1080,
@@ -338,7 +628,7 @@ export const RESOLUTION_DIMENSIONS: Record<
     description: "Vertical 9:16 with safe-zone auto-fit",
   },
   instagram_post: {
-    label: "Instagram Post",
+    label: "Instagram Square",
     platform: "Instagram",
     tag: "1080×1080",
     width: 1080,
@@ -347,4 +637,39 @@ export const RESOLUTION_DIMENSIONS: Record<
     recommendedMbps: 12,
     description: "Square 1:1 feed video with safe margins",
   },
+  instagram_portrait: {
+    label: "Instagram Feed 4:5",
+    platform: "Instagram",
+    tag: "1080×1350",
+    width: 1080,
+    height: 1350,
+    aspect: "4:5",
+    recommendedMbps: 12,
+    description: "Tall portrait feed composition",
+  },
+  custom: {
+    label: "Custom Export",
+    platform: "Custom",
+    tag: "Custom",
+    width: 1920,
+    height: 1080,
+    aspect: "custom",
+    recommendedMbps: 16,
+    description: "User-defined pixel dimensions",
+  },
 };
+
+export function getExportDimensions(settings: ExportSettings): {
+  width: number;
+  height: number;
+  aspect: AspectRatioPreset;
+  tag: string;
+} {
+  if (settings.resolution === "custom") {
+    const w = Math.max(480, Math.min(3840, Math.round(settings.customWidth || 1920)));
+    const h = Math.max(480, Math.min(3840, Math.round(settings.customHeight || 1080)));
+    return { width: w, height: h, aspect: "custom", tag: `${w}×${h}` };
+  }
+  const meta = RESOLUTION_DIMENSIONS[settings.resolution];
+  return { width: meta.width, height: meta.height, aspect: meta.aspect, tag: meta.tag };
+}
