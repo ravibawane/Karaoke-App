@@ -58,6 +58,11 @@ export type ResolutionPreset =
 export type BackgroundType = "preset" | "solid" | "gradient" | "custom_image" | "custom_video";
 export type SingerRole = "male" | "female" | "duet" | "custom";
 export type PreviewQuality = "draft" | "hd";
+export type SyncStatus = "unsynced" | "ai" | "manual" | "review";
+export type SyncMode = "ai" | "manual";
+export type ManualSyncGranularity = "line" | "word";
+
+export const PLAYBACK_SPEED_OPTIONS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 
 export interface SingerStylePreset {
   label: string;
@@ -70,6 +75,7 @@ export interface SyncWord {
   text: string;
   startMs: number;
   endMs: number;
+  syncStatus?: SyncStatus;
 }
 
 export interface LyricLine {
@@ -80,6 +86,8 @@ export interface LyricLine {
   words: SyncWord[];
   /** Distinguishes genuine word-level timing (AI/enhanced LRC) from estimated line-level timing */
   timingPrecision?: "word" | "line";
+  /** Tracks whether timestamp is unsynced, AI-generated, manually corrected, or needs review */
+  syncStatus?: SyncStatus;
 }
 
 export interface LyricStanza {

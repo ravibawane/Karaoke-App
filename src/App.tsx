@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, X } from "lucide-react";
 import { ExportModal } from "./components/ExportModal";
 import { LeftContentPanel } from "./components/LeftContentPanel";
 import { LeftToolRail } from "./components/LeftToolRail";
+import { ManualSyncWorkspace } from "./components/ManualSyncWorkspace";
 import { PreviewStage } from "./components/PreviewStage";
 import { ProjectDashboard } from "./components/ProjectDashboard";
 import { PropertiesInspector } from "./components/PropertiesInspector";
@@ -12,6 +13,7 @@ import { TopBar } from "./components/TopBar";
 import {
   computeWaveformPeaks,
   createDemoProject,
+  encodeAiSyncWavBlob,
   encodeWavBlob,
   separateAudioStems,
 } from "./lib/audioSeparation";
@@ -24,6 +26,7 @@ import {
   exportToVTT,
   flattenLines,
   formatRulerMs,
+  getLineSyncStatus,
   rescaleLineWords,
   stanzasToRawText,
   uid,
@@ -48,6 +51,7 @@ import {
   type LeftToolId,
   type LyricStanza,
   type LyricStyle,
+  type ManualSyncGranularity,
   type MixerSettings,
   type OverlayTextItem,
   type PreviewQuality,
@@ -58,6 +62,8 @@ import {
   type SelectedElementType,
   type SeparationMode,
   type SingerStylePreset,
+  type SyncMode,
+  type SyncStatus,
   type TrackStates,
 } from "./types/karaoke";
 
@@ -86,6 +92,23 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
   return btoa(binary);
 }
 
+async function parseApiJson<T>(resp: Response, fallbackLabel: string): Promise<T> {
+  const contentType = resp.headers.get("content-type") || "";
+  if (contentType.includes("application/json")) {
+    const data = (await resp.json()) as T & { error?: string };
+    if (!resp.ok) throw new Error(data.error || `${fallbackLabel} failed (${resp.status}).`);
+    return data;
+  }
+  const text = await resp.text().catch(() => "");
+  if (resp.status === 413 || /413|too large/i.test(text)) {
+    throw new Error("Audio file is too large for the AI sync request. Please try a shorter track or use Tap-to-Sync.");
+  }
+  if (resp.status === 504 || resp.status === 502 || /timeout|gateway/i.test(text)) {
+    throw new Error("AI sync timed out waiting for the server. Please try again in a moment.");
+  }
+  throw new Error(`${fallbackLabel} returned an unexpected response (${resp.status}).`);
+}
+
 function loadJson<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
@@ -94,6 +117,26 @@ function loadJson<T>(key: string, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+interface PitchAudioElement extends HTMLAudioElement {
+  webkitPreservesPitch?: boolean;
+  mozPreservesPitch?: boolean;
+}
+
+function applyPreservesPitch(el: HTMLAudioElement, enabled = true): void {
+  const p = el as PitchAudioElement;
+  try {
+    p.preservesPitch = enabled;
+    p.webkitPreservesPitch = enabled;
+    p.mozPreservesPitch = enabled;
+  } catch {
+    // ignore unsupported browsers
+  }
+}
+
+function normalizeLyricMatch(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
 export default function App() {
@@ -178,11 +221,22 @@ export default function App() {
   const [exportCompleteLabel, setExportCompleteLabel] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
 
-  // Playback & Tap-to-Sync
+  // Playback, Manual Sync & Tap-to-Sync
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTimeMs, setCurrentTimeMs] = useState(0);
   const [isTapSyncActive, setIsTapSyncActive] = useState(false);
   const [tapCursor, setTapCursor] = useState(0);
+  const [syncMode, setSyncMode] = useState<SyncMode>("ai");
+  const [hasEnteredManualOnce, setHasEnteredManualOnce] = useState(false);
+  const [manualGranularity, setManualGranularity] = useState<ManualSyncGranularity>("line");
+  const [selectedWordIndex, setSelectedWordIndex] = useState(0);
+  const [isReviewing, setIsReviewing] = useState(false);
+  const [autoAdvance, setAutoAdvance] = useState(true);
+  const [pauseAfterStamp, setPauseAfterStamp] = useState(false);
+  const [preserveManualOnAi, setPreserveManualOnAi] = useState(true);
+  const [loopEnabled, setLoopEnabled] = useState(false);
+  const [loopStartMs, setLoopStartMs] = useState(0);
+  const [loopEndMs, setLoopEndMs] = useState(0);
 
   // Media elements
   const [backdropImage, setBackdropImage] = useState<HTMLImageElement | null>(null);
@@ -221,6 +275,39 @@ export default function App() {
   const currentTimeMsRef = useRef(0);
   const isPlayingRef = useRef(false);
   const exportAbortRef = useRef<AbortController | null>(null);
+  const preReviewSpeedRef = useRef(0.5);
+
+  // Pitch-preserving HTMLAudioElement refs (original media timeline, preservesPitch = true)
+  const instElRef = useRef<HTMLAudioElement | null>(null);
+  const vocalElRef = useRef<HTMLAudioElement | null>(null);
+  const bgmElRef = useRef<HTMLAudioElement | null>(null);
+  const instUrlRef = useRef<string | null>(null);
+  const vocalUrlRef = useRef<string | null>(null);
+  const bgmUrlRef = useRef<string | null>(null);
+  const mediaSrcConnectedRef = useRef(false);
+  const playbackModeRef = useRef<"element" | "buffer">("element");
+  const bgmDelayTimerRef = useRef<number | null>(null);
+  const loopEnabledRef = useRef(false);
+  const loopStartMsRef = useRef(0);
+  const loopEndMsRef = useRef(0);
+
+  useEffect(() => {
+    loopEnabledRef.current = loopEnabled;
+    loopStartMsRef.current = loopStartMs;
+    loopEndMsRef.current = loopEndMs;
+  }, [loopEnabled, loopStartMs, loopEndMs]);
+
+  useEffect(() => {
+    return () => {
+      if (bgmDelayTimerRef.current !== null) window.clearTimeout(bgmDelayTimerRef.current);
+      for (const ref of [instUrlRef, vocalUrlRef, bgmUrlRef]) {
+        if (ref.current) {
+          URL.revokeObjectURL(ref.current);
+          ref.current = null;
+        }
+      }
+    };
+  }, []);
 
   const hasAudio = durationMs > 0;
   const flatLines = useMemo(() => flattenLines(stanzas), [stanzas]);
@@ -373,7 +460,35 @@ export default function App() {
       instBufferRef.current = null;
       vocalBufferRef.current = null;
       bgmBufferRef.current = null;
+      if (bgmUrlRef.current) {
+        URL.revokeObjectURL(bgmUrlRef.current);
+        bgmUrlRef.current = null;
+      }
+      if (bgmElRef.current) {
+        bgmElRef.current.pause();
+        bgmElRef.current.removeAttribute("src");
+        bgmElRef.current.load();
+      }
+      for (const [elRef, urlRef] of [
+        [instElRef, instUrlRef],
+        [vocalElRef, vocalUrlRef],
+      ] as const) {
+        if (urlRef.current) {
+          URL.revokeObjectURL(urlRef.current);
+          urlRef.current = null;
+        }
+        if (elRef.current) {
+          elRef.current.pause();
+          elRef.current.removeAttribute("src");
+          elRef.current.load();
+        }
+      }
       setBgmName(null);
+      setLoopEnabled(false);
+      setLoopStartMs(0);
+      setLoopEndMs(0);
+      setIsReviewing(false);
+      setSelectedWordIndex(0);
       setHistoryPast([]);
       setHistoryFuture([]);
       setCurrentTimeMs(0);
@@ -411,6 +526,12 @@ export default function App() {
     originalBufferRef.current = null;
     instBufferRef.current = null;
     vocalBufferRef.current = null;
+    setLoopEnabled(false);
+    setLoopStartMs(0);
+    setLoopEndMs(0);
+    setIsReviewing(false);
+    setSelectedWordIndex(0);
+    setSelectedLineId(proj.stanzas?.[0]?.lines?.[0]?.id ?? null);
     setHistoryPast([]);
     setHistoryFuture([]);
     setCurrentTimeMs(0);
@@ -463,7 +584,50 @@ export default function App() {
     });
   }, []);
 
-  // Audio Graph Setup
+  // Audio Graph Setup (routes both pitch-preserving <audio> elements & fallback buffer nodes)
+  const ensureMediaElements = useCallback(() => {
+    const createEl = () => {
+      const el = document.createElement("audio");
+      el.preload = "auto";
+      el.crossOrigin = "anonymous";
+      applyPreservesPitch(el, true);
+      return el;
+    };
+    if (!instElRef.current) instElRef.current = createEl();
+    if (!vocalElRef.current) vocalElRef.current = createEl();
+    if (!bgmElRef.current) bgmElRef.current = createEl();
+    return { instEl: instElRef.current, vocalEl: vocalElRef.current, bgmEl: bgmElRef.current };
+  }, []);
+
+  const assignBufferToElement = useCallback(
+    (
+      elRef: MutableRefObject<HTMLAudioElement | null>,
+      urlRef: MutableRefObject<string | null>,
+      buffer: AudioBuffer | null
+    ) => {
+      ensureMediaElements();
+      const el = elRef.current;
+      if (!el) return;
+      el.pause();
+      if (urlRef.current) {
+        URL.revokeObjectURL(urlRef.current);
+        urlRef.current = null;
+      }
+      if (!buffer) {
+        el.removeAttribute("src");
+        el.load();
+        return;
+      }
+      const blob = encodeWavBlob(buffer);
+      const url = URL.createObjectURL(blob);
+      urlRef.current = url;
+      el.src = url;
+      applyPreservesPitch(el, true);
+      el.load();
+    },
+    [ensureMediaElements]
+  );
+
   const ensureAudioGraph = useCallback(() => {
     if (audioCtxRef.current) return audioCtxRef.current;
     const ctx = new AudioContext();
@@ -502,38 +666,68 @@ export default function App() {
     spectrumBufRef.current = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
     meterBufLRef.current = new Float32Array(new ArrayBuffer(aL.frequencyBinCount * 4));
     meterBufRRef.current = new Float32Array(new ArrayBuffer(aR.frequencyBinCount * 4));
-    return ctx;
-  }, []);
 
-  // Live gain updates
+    // Attach MediaElementAudioSourceNode once per element for pitch-preserving variable speed
+    if (!mediaSrcConnectedRef.current) {
+      const { instEl, vocalEl, bgmEl } = ensureMediaElements();
+      try {
+        ctx.createMediaElementSource(instEl).connect(instGain);
+        ctx.createMediaElementSource(vocalEl).connect(vocalGain);
+        ctx.createMediaElementSource(bgmEl).connect(bgmGain);
+        mediaSrcConnectedRef.current = true;
+      } catch {
+        // Fallback to BufferSourceNode if environment restricts media element capture
+        mediaSrcConnectedRef.current = false;
+      }
+    }
+    return ctx;
+  }, [ensureMediaElements]);
+
+  // Live gain & pitch-preserving playback rate updates
   useEffect(() => {
     const ctx = audioCtxRef.current;
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const audioOn = trackStates.audio.visible;
-    const bgmOn = trackStates.bgm.visible;
-    instGainRef.current?.gain.setTargetAtTime(
-      !audioOn || mixer.instrumentalMuted || mixer.vocalSolo ? 0 : mixer.instrumentalVolume,
-      now,
-      0.015
-    );
-    vocalGainRef.current?.gain.setTargetAtTime(
-      !audioOn ? 0 : mixer.vocalSolo ? 1.0 : mixer.guideVocalPercent / 100,
-      now,
-      0.015
-    );
-    bgmGainRef.current?.gain.setTargetAtTime(
-      !bgmOn || mixer.bgmMuted || mixer.vocalSolo ? 0 : mixer.bgmVolume,
-      now,
-      0.02
-    );
-    masterGainRef.current?.gain.setTargetAtTime(mixer.masterVolume, now, 0.015);
+    if (ctx) {
+      const now = ctx.currentTime;
+      const audioOn = trackStates.audio.visible;
+      const bgmOn = trackStates.bgm.visible;
+      instGainRef.current?.gain.setTargetAtTime(
+        !audioOn || mixer.instrumentalMuted || mixer.vocalSolo ? 0 : mixer.instrumentalVolume,
+        now,
+        0.015
+      );
+      vocalGainRef.current?.gain.setTargetAtTime(
+        !audioOn ? 0 : mixer.vocalSolo ? 1.0 : mixer.guideVocalPercent / 100,
+        now,
+        0.015
+      );
+      bgmGainRef.current?.gain.setTargetAtTime(
+        !bgmOn || mixer.bgmMuted || mixer.vocalSolo ? 0 : mixer.bgmVolume,
+        now,
+        0.02
+      );
+      masterGainRef.current?.gain.setTargetAtTime(mixer.masterVolume, now, 0.015);
+    }
 
     if (instSourceRef.current) instSourceRef.current.playbackRate.value = mixer.playbackRate;
     if (vocalSourceRef.current) vocalSourceRef.current.playbackRate.value = mixer.playbackRate;
+    if (bgmSourceRef.current) bgmSourceRef.current.playbackRate.value = mixer.playbackRate;
+
+    for (const el of [instElRef.current, vocalElRef.current, bgmElRef.current]) {
+      if (!el) continue;
+      applyPreservesPitch(el, true);
+      try {
+        el.playbackRate = mixer.playbackRate;
+      } catch {
+        // ignore unsupported speed clamps
+      }
+    }
   }, [mixer, trackStates.audio.visible, trackStates.bgm.visible]);
 
   const stopActiveSources = useCallback(() => {
+    if (bgmDelayTimerRef.current !== null) {
+      window.clearTimeout(bgmDelayTimerRef.current);
+      bgmDelayTimerRef.current = null;
+    }
     for (const ref of [instSourceRef, vocalSourceRef, bgmSourceRef]) {
       if (ref.current) {
         try {
@@ -545,19 +739,25 @@ export default function App() {
         ref.current = null;
       }
     }
+    for (const el of [instElRef.current, vocalElRef.current, bgmElRef.current]) {
+      if (el) {
+        try {
+          el.pause();
+        } catch {
+          // ignore
+        }
+      }
+    }
     if (backdropVideo) backdropVideo.pause();
   }, [backdropVideo]);
 
-  const startPlaybackFrom = useCallback(
+  const startBufferPlaybackFrom = useCallback(
     (startMs: number) => {
       const inst = instBufferRef.current;
       const vocal = vocalBufferRef.current;
       if (!inst || !vocal) return;
 
       const ctx = ensureAudioGraph();
-      if (ctx.state === "suspended") ctx.resume().catch(() => {});
-      stopActiveSources();
-
       const offsetSec = Math.max(0, Math.min(inst.duration - 0.05, startMs / 1000));
       const startAt = ctx.currentTime + 0.01;
 
@@ -580,6 +780,7 @@ export default function App() {
         const bgmStartSec = Math.max(0, mixer.bgmOffsetMs / 1000);
         const bgmSrc = ctx.createBufferSource();
         bgmSrc.buffer = bgmBufferRef.current;
+        bgmSrc.playbackRate.value = mixer.playbackRate;
         bgmSrc.loop = mixer.bgmLoop;
         bgmSrc.connect(bgmGainRef.current!);
         if (offsetSec >= bgmStartSec) {
@@ -590,10 +791,34 @@ export default function App() {
             bgmSrc.start(startAt, intoBgm);
           }
         } else {
-          bgmSrc.start(startAt + (bgmStartSec - offsetSec), 0);
+          bgmSrc.start(startAt + (bgmStartSec - offsetSec) / Math.max(0.25, mixer.playbackRate), 0);
         }
         bgmSourceRef.current = bgmSrc;
       }
+
+      playbackModeRef.current = "buffer";
+      playStartedAtCtxRef.current = startAt;
+      playStartOffsetSecRef.current = offsetSec;
+      isPlayingRef.current = true;
+      setIsPlaying(true);
+    },
+    [ensureAudioGraph, mixer.bgmOffsetMs, mixer.bgmLoop, mixer.playbackRate]
+  );
+
+  const startPlaybackFrom = useCallback(
+    (startMs: number) => {
+      const inst = instBufferRef.current;
+      const vocal = vocalBufferRef.current;
+      if (!inst || !vocal) return;
+
+      const ctx = ensureAudioGraph();
+      if (ctx.state === "suspended") ctx.resume().catch(() => {});
+      stopActiveSources();
+
+      const offsetSec = Math.max(0, Math.min(inst.duration - 0.05, startMs / 1000));
+      const instEl = instElRef.current;
+      const vocalEl = vocalElRef.current;
+      const bgmEl = bgmElRef.current;
 
       if (backdropVideo && style.backgroundType === "custom_video") {
         try {
@@ -604,12 +829,73 @@ export default function App() {
         }
       }
 
-      playStartedAtCtxRef.current = startAt;
-      playStartOffsetSecRef.current = offsetSec;
-      isPlayingRef.current = true;
-      setIsPlaying(true);
+      // Prefer pitch-preserving HTMLAudioElement playback when Blob URLs are ready
+      if (mediaSrcConnectedRef.current && instEl && vocalEl && instUrlRef.current && vocalUrlRef.current) {
+        try {
+          applyPreservesPitch(instEl, true);
+          applyPreservesPitch(vocalEl, true);
+          instEl.playbackRate = mixer.playbackRate;
+          vocalEl.playbackRate = mixer.playbackRate;
+          instEl.currentTime = offsetSec;
+          vocalEl.currentTime = offsetSec;
+          playbackModeRef.current = "element";
+          isPlayingRef.current = true;
+          setIsPlaying(true);
+
+          const p1 = instEl.play();
+          const p2 = vocalEl.play();
+          p1?.catch(() => {
+            if (isPlayingRef.current && playbackModeRef.current === "element") {
+              stopActiveSources();
+              startBufferPlaybackFrom(startMs);
+            }
+          });
+          p2?.catch(() => {});
+
+          if (bgmEl && bgmBufferRef.current && bgmUrlRef.current) {
+            const bgmStartSec = Math.max(0, mixer.bgmOffsetMs / 1000);
+            applyPreservesPitch(bgmEl, true);
+            bgmEl.playbackRate = mixer.playbackRate;
+            bgmEl.loop = mixer.bgmLoop;
+            if (offsetSec >= bgmStartSec) {
+              const intoBgm = mixer.bgmLoop
+                ? (offsetSec - bgmStartSec) % bgmBufferRef.current.duration
+                : offsetSec - bgmStartSec;
+              if (mixer.bgmLoop || intoBgm < bgmBufferRef.current.duration) {
+                bgmEl.currentTime = Math.max(0, intoBgm);
+                bgmEl.play().catch(() => {});
+              }
+            } else {
+              const waitMs = Math.max(
+                0,
+                ((bgmStartSec - offsetSec) / Math.max(0.25, mixer.playbackRate)) * 1000
+              );
+              bgmDelayTimerRef.current = window.setTimeout(() => {
+                if (isPlayingRef.current && bgmElRef.current && bgmUrlRef.current) {
+                  bgmElRef.current.currentTime = 0;
+                  bgmElRef.current.play().catch(() => {});
+                }
+              }, waitMs);
+            }
+          }
+          return;
+        } catch {
+          // Fall through to AudioBufferSourceNode fallback
+        }
+      }
+
+      startBufferPlaybackFrom(startMs);
     },
-    [ensureAudioGraph, stopActiveSources, mixer.bgmOffsetMs, mixer.bgmLoop, mixer.playbackRate, backdropVideo, style.backgroundType]
+    [
+      ensureAudioGraph,
+      stopActiveSources,
+      startBufferPlaybackFrom,
+      mixer.bgmOffsetMs,
+      mixer.bgmLoop,
+      mixer.playbackRate,
+      backdropVideo,
+      style.backgroundType,
+    ]
   );
 
   const pausePlayback = useCallback(() => {
@@ -626,7 +912,14 @@ export default function App() {
     if (isPlayingRef.current) {
       pausePlayback();
     } else {
-      const start = currentTimeMsRef.current >= durationMs - 80 ? 0 : currentTimeMsRef.current;
+      const start =
+        loopEnabledRef.current && loopEndMsRef.current > loopStartMsRef.current + 100
+          ? currentTimeMsRef.current < loopStartMsRef.current || currentTimeMsRef.current >= loopEndMsRef.current - 50
+            ? loopStartMsRef.current
+            : currentTimeMsRef.current
+          : currentTimeMsRef.current >= durationMs - 80
+          ? 0
+          : currentTimeMsRef.current;
       startPlaybackFrom(start);
     }
   }, [durationMs, pausePlayback, startPlaybackFrom, showNotice]);
@@ -638,26 +931,69 @@ export default function App() {
       setCurrentTimeMs(clamped);
       if (isPlayingRef.current) {
         startPlaybackFrom(clamped);
-      } else if (backdropVideo && style.backgroundType === "custom_video") {
-        try {
-          backdropVideo.currentTime = (clamped / 1000) % Math.max(1, backdropVideo.duration || 1);
-        } catch {
-          // ignore
+      } else {
+        if (instElRef.current && instUrlRef.current) {
+          try {
+            instElRef.current.currentTime = clamped / 1000;
+          } catch {
+            // ignore
+          }
+        }
+        if (vocalElRef.current && vocalUrlRef.current) {
+          try {
+            vocalElRef.current.currentTime = clamped / 1000;
+          } catch {
+            // ignore
+          }
+        }
+        if (backdropVideo && style.backgroundType === "custom_video") {
+          try {
+            backdropVideo.currentTime = (clamped / 1000) % Math.max(1, backdropVideo.duration || 1);
+          } catch {
+            // ignore
+          }
         }
       }
     },
     [durationMs, startPlaybackFrom, backdropVideo, style.backgroundType]
   );
 
-  // Sync playback clock bound to AudioContext.currentTime
+  // Sync playback clock directly to the original media timeline (never elapsed wall-clock)
   useEffect(() => {
     let rafId = 0;
     const tick = () => {
-      if (isPlayingRef.current && audioCtxRef.current) {
-        const elapsedSec =
-          (audioCtxRef.current.currentTime - playStartedAtCtxRef.current) * mixer.playbackRate;
-        const posMs = Math.max(0, (playStartOffsetSecRef.current + elapsedSec) * 1000);
-        if (posMs >= durationMs && durationMs > 0) {
+      if (isPlayingRef.current) {
+        let posMs = currentTimeMsRef.current;
+        if (playbackModeRef.current === "element" && instElRef.current && instUrlRef.current) {
+          posMs = Math.max(0, instElRef.current.currentTime * 1000);
+          // Re-align vocal stem if browser drift exceeds 80ms
+          if (vocalElRef.current && vocalUrlRef.current) {
+            const drift = Math.abs(vocalElRef.current.currentTime - instElRef.current.currentTime);
+            if (drift > 0.08) {
+              try {
+                vocalElRef.current.currentTime = instElRef.current.currentTime;
+              } catch {
+                // ignore
+              }
+            }
+          }
+        } else if (audioCtxRef.current) {
+          const elapsedSec =
+            (audioCtxRef.current.currentTime - playStartedAtCtxRef.current) * mixer.playbackRate;
+          posMs = Math.max(0, (playStartOffsetSecRef.current + elapsedSec) * 1000);
+        }
+
+        // Enforce A–B Loop region without altering stored timestamps
+        if (
+          loopEnabledRef.current &&
+          loopEndMsRef.current > loopStartMsRef.current + 100 &&
+          posMs >= loopEndMsRef.current
+        ) {
+          const restartMs = loopStartMsRef.current;
+          currentTimeMsRef.current = restartMs;
+          setCurrentTimeMs(restartMs);
+          startPlaybackFrom(restartMs);
+        } else if (posMs >= durationMs && durationMs > 0) {
           currentTimeMsRef.current = durationMs;
           setCurrentTimeMs(durationMs);
           pausePlayback();
@@ -670,7 +1006,7 @@ export default function App() {
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [durationMs, pausePlayback, mixer.playbackRate]);
+  }, [durationMs, pausePlayback, startPlaybackFrom, mixer.playbackRate]);
 
   // Vocal Separation
   const runSeparation = useCallback(
@@ -685,6 +1021,8 @@ export default function App() {
       if (cached) {
         instBufferRef.current = cached.instrumental;
         vocalBufferRef.current = cached.vocalGuide;
+        assignBufferToElement(instElRef, instUrlRef, cached.instrumental);
+        assignBufferToElement(vocalElRef, vocalUrlRef, cached.vocalGuide);
         setSeparationMode(mode);
         if (wasPlaying) startPlaybackFrom(resumeMs);
         return;
@@ -705,6 +1043,8 @@ export default function App() {
         });
         instBufferRef.current = result.instrumental;
         vocalBufferRef.current = result.vocalGuide;
+        assignBufferToElement(instElRef, instUrlRef, result.instrumental);
+        assignBufferToElement(vocalElRef, vocalUrlRef, result.vocalGuide);
         setMonoFallback(result.monoFallback);
         if (wasPlaying) startPlaybackFrom(resumeMs);
         showNotice("success", `Instrumental ready (${SEPARATION_MODES.find((m) => m.id === mode)?.name}).`);
@@ -714,7 +1054,7 @@ export default function App() {
         setIsSeparating(false);
       }
     },
-    [pausePlayback, startPlaybackFrom, showNotice]
+    [pausePlayback, startPlaybackFrom, assignBufferToElement, showNotice]
   );
 
   const handleAudioFileSelected = useCallback(
@@ -752,14 +1092,19 @@ export default function App() {
         if (!songTitle) setSongTitle(cleanName || "Untitled Track");
         if (projectName === "Untitled Project") setProjectName(cleanName || "Untitled Project");
 
-        if (file.size <= 20 * 1024 * 1024) {
+        // Keep small compressed files as-is; otherwise downsample to compact mono WAV (<3 MB) for proxy reliability
+        if (file.size <= 2.5 * 1024 * 1024) {
           setAudioFileBlob({
             base64: arrayBufferToBase64(rawBytes),
             mimeType: file.type || "audio/mp3",
           });
         } else {
-          setAudioFileBlob(null);
-          showNotice("info", "Track loaded (>20 MB exceeds AI sync limit; manual sync ready).");
+          const compactBlob = await encodeAiSyncWavBlob(decoded, 3_000_000);
+          const compactBytes = await compactBlob.arrayBuffer();
+          setAudioFileBlob({
+            base64: arrayBufferToBase64(compactBytes),
+            mimeType: "audio/wav",
+          });
         }
         await runSeparation(separationMode, decoded);
       } catch {
@@ -804,8 +1149,8 @@ export default function App() {
         currentTimeMsRef.current = 0;
         setCurrentTimeMs(0);
 
-        const wavBlob = encodeWavBlob(demo.audioBuffer);
-        const wavBytes = await wavBlob.arrayBuffer();
+        const compactBlob = await encodeAiSyncWavBlob(demo.audioBuffer, 2_500_000);
+        const wavBytes = await compactBlob.arrayBuffer();
         setAudioFileBlob({ base64: arrayBufferToBase64(wavBytes), mimeType: "audio/wav" });
         await runSeparation("adaptive_spectral", demo.audioBuffer);
       } catch (err) {
@@ -874,6 +1219,7 @@ export default function App() {
         const ctx = ensureAudioGraph();
         const decoded = await ctx.decodeAudioData(bytes);
         bgmBufferRef.current = decoded;
+        assignBufferToElement(bgmElRef, bgmUrlRef, decoded);
         setBgmName(file.name);
         if (isPlayingRef.current) startPlaybackFrom(currentTimeMsRef.current);
         showNotice("success", `Background music "${file.name}" loaded.`);
@@ -881,7 +1227,7 @@ export default function App() {
         showNotice("error", "Could not decode background music file.");
       }
     },
-    [ensureAudioGraph, startPlaybackFrom, showNotice]
+    [ensureAudioGraph, assignBufferToElement, startPlaybackFrom, showNotice]
   );
 
   const handleCreateBedFromMp3 = useCallback(
@@ -909,6 +1255,7 @@ export default function App() {
           bedBuffer = result.instrumental;
         }
         bgmBufferRef.current = bedBuffer;
+        assignBufferToElement(bgmElRef, bgmUrlRef, bedBuffer);
         const base = (songTitle || "track").replace(/[^a-zA-Z0-9_-]+/g, "-").toLowerCase();
         setBgmName(`${base}-bed-${mode}.wav`);
         setMixer((prev) => ({
@@ -924,7 +1271,7 @@ export default function App() {
         setIsCreatingBed(false);
       }
     },
-    [songTitle, showNotice]
+    [songTitle, assignBufferToElement, showNotice]
   );
 
   const handleDownloadBedWav = useCallback(() => {
@@ -1014,8 +1361,7 @@ export default function App() {
           mimeType: audioFileBlob.mimeType,
         }),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Transcription failed.");
+      const data = await parseApiJson<{ lyrics: string }>(resp, "Transcription");
       setRawLyrics(data.lyrics);
       showNotice("success", "Lyrics transcribed. Click AI Sync Lyrics to align timing.");
     } catch (err) {
@@ -1025,86 +1371,487 @@ export default function App() {
     }
   }, [audioFileBlob, showNotice]);
 
-  const handleAiSyncLyrics = useCallback(async () => {
-    if (!audioFileBlob) {
-      showNotice("error", "Upload an audio track under 20 MB for AI sync.");
-      return;
-    }
-    if (!rawLyrics.trim()) return;
-    setIsSyncing(true);
-    try {
-      const resp = await fetch("/api/sync-lyrics", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          audioBase64: audioFileBlob.base64,
-          mimeType: audioFileBlob.mimeType,
-          lyrics: rawLyrics,
-          durationMs,
-          songTitle,
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "AI sync failed.");
-      pushUndo();
-      const mapped: LyricStanza[] = data.stanzas.map(
-        (s: {
-          label: string;
-          lines: Array<{
-            text: string;
-            startMs: number;
-            endMs: number;
-            words?: Array<{ text: string; startMs: number; endMs: number }>;
+  const handleAiSyncLyrics = useCallback(
+    async (onlySelected = false) => {
+      if (!audioFileBlob) {
+        showNotice("error", "Upload an audio track first for AI sync.");
+        return;
+      }
+      const targetStanza =
+        onlySelected && selectedLineId
+          ? stanzas.find((s) => s.lines.some((l) => l.id === selectedLineId)) ?? null
+          : null;
+      const lyricsPayload = targetStanza
+        ? targetStanza.lines.map((l) => l.text).join("\n")
+        : rawLyrics.trim() || stanzasToRawText(stanzas);
+      if (!lyricsPayload.trim()) {
+        showNotice("error", "Add or paste lyrics before running AI Sync.");
+        return;
+      }
+
+      setIsSyncing(true);
+      try {
+        const resp = await fetch("/api/sync-lyrics", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            audioBase64: audioFileBlob.base64,
+            mimeType: audioFileBlob.mimeType,
+            lyrics: lyricsPayload,
+            durationMs,
+            songTitle,
+          }),
+        });
+        const data = await parseApiJson<{
+          stanzas: Array<{
+            label: string;
+            lines: Array<{
+              text: string;
+              startMs: number;
+              endMs: number;
+              words?: Array<{ text: string; startMs: number; endMs: number }>;
+            }>;
           }>;
-        }) => ({
+        }>(resp, "AI Sync");
+        pushUndo();
+
+        if (targetStanza) {
+          const aiLines = data.stanzas.flatMap((s) => s.lines);
+          setStanzas((prev) =>
+            prev.map((s) => {
+              if (s.id !== targetStanza.id) return s;
+              const nextLines = s.lines.map((existing, idx) => {
+                if (preserveManualOnAi && existing.syncStatus === "manual") return existing;
+                const match =
+                  aiLines.find((al) => normalizeLyricMatch(al.text) === normalizeLyricMatch(existing.text)) ??
+                  aiLines[idx];
+                if (!match) return existing;
+                const hasWords = Array.isArray(match.words) && match.words.length > 0;
+                return {
+                  ...existing,
+                  startMs: match.startMs,
+                  endMs: match.endMs,
+                  words: hasWords
+                    ? match.words!.map((w) => ({ ...w, syncStatus: "ai" as const }))
+                    : buildWordsForLine(existing.text, match.startMs, match.endMs),
+                  timingPrecision: hasWords ? ("word" as const) : ("line" as const),
+                  syncStatus: "ai" as const,
+                };
+              });
+              return { ...s, lines: nextLines };
+            })
+          );
+          showNotice("success", `Re-synced "${targetStanza.label}" with AI timing.`);
+          return;
+        }
+
+        const existingFlat = flattenLines(stanzas);
+        const usedExisting = new Set<string>();
+        let globalIdx = 0;
+
+        const mapped: LyricStanza[] = data.stanzas.map((s) => ({
           id: uid("stanza"),
           label: s.label,
           singerRole: "duet",
           lines: s.lines.map((l) => {
+            const norm = normalizeLyricMatch(l.text);
+            const prevMatch =
+              existingFlat.find(
+                (ex) => !usedExisting.has(ex.id) && normalizeLyricMatch(ex.text) === norm
+              ) ?? existingFlat[globalIdx];
+            globalIdx += 1;
+
+            if (preserveManualOnAi && prevMatch && prevMatch.syncStatus === "manual") {
+              usedExisting.add(prevMatch.id);
+              return {
+                id: prevMatch.id,
+                text: l.text,
+                startMs: prevMatch.startMs,
+                endMs: prevMatch.endMs,
+                words: prevMatch.words,
+                timingPrecision: prevMatch.timingPrecision,
+                syncStatus: "manual" as const,
+              };
+            }
+
             const hasWords = Array.isArray(l.words) && l.words.length > 0;
             return {
               id: uid("line"),
               text: l.text,
               startMs: l.startMs,
               endMs: l.endMs,
-              words: hasWords ? l.words! : buildWordsForLine(l.text, l.startMs, l.endMs),
-              timingPrecision: hasWords ? "word" : "line",
+              words: hasWords
+                ? l.words!.map((w) => ({ ...w, syncStatus: "ai" as const }))
+                : buildWordsForLine(l.text, l.startMs, l.endMs),
+              timingPrecision: hasWords ? ("word" as const) : ("line" as const),
+              syncStatus: "ai" as const,
             };
           }),
-        })
-      );
-      setStanzas(mapped);
-      setSelectedLineId(mapped[0]?.lines[0]?.id ?? null);
-      showNotice("success", "Lyrics synchronized with AI timing.");
-    } catch (err) {
-      showNotice("error", err instanceof Error ? err.message : "AI sync failed.");
-    } finally {
-      setIsSyncing(false);
-    }
-  }, [audioFileBlob, rawLyrics, durationMs, songTitle, pushUndo, showNotice]);
+        }));
+        const preservedCount = mapped.reduce(
+          (acc, s) => acc + s.lines.filter((l) => l.syncStatus === "manual").length,
+          0
+        );
+        setStanzas(mapped);
+        setSelectedLineId(mapped[0]?.lines[0]?.id ?? null);
+        showNotice(
+          "success",
+          preservedCount > 0
+            ? `AI Sync complete (${preservedCount} manual timestamp${preservedCount === 1 ? "" : "s"} preserved).`
+            : "Lyrics synchronized with AI timing."
+        );
+      } catch (err) {
+        showNotice("error", err instanceof Error ? err.message : "AI sync failed.");
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [audioFileBlob, rawLyrics, stanzas, selectedLineId, preserveManualOnAi, durationMs, songTitle, pushUndo, showNotice]
+  );
 
   // Lyric Line Editing Helpers
   const handleAutoDistribute = useCallback(() => {
     const next = distributeLyricsToStanzas(rawLyrics, durationMs || 180000).map((s) => ({
       ...s,
       singerRole: "duet" as const,
-      lines: s.lines.map((l) => ({ ...l, timingPrecision: "line" as const })),
+      lines: s.lines.map((l) => ({ ...l, timingPrecision: "line" as const, syncStatus: "review" as const })),
     }));
     if (next.length === 0) return;
     pushUndo();
     setStanzas(next);
     setSelectedLineId(next[0]?.lines[0]?.id ?? null);
-    showNotice("info", "Lyrics spaced evenly across the track (line-level estimate).");
+    showNotice("info", "Lyrics spaced evenly across the track (marked Needs review).");
   }, [rawLyrics, durationMs, pushUndo, showNotice]);
 
-  const handleUpdateLineTiming = useCallback((lineId: string, startMs: number, endMs: number) => {
+  const handleUpdateLineTiming = useCallback(
+    (lineId: string, startMs: number, endMs: number, status?: SyncStatus) => {
+      setStanzas((prev) =>
+        prev.map((s) => ({
+          ...s,
+          lines: s.lines.map((l) =>
+            l.id === lineId
+              ? { ...rescaleLineWords(l, startMs, endMs), syncStatus: status ?? "manual" }
+              : l
+          ),
+        }))
+      );
+    },
+    []
+  );
+
+  const handleSelectLineWithWordReset = useCallback((lineId: string) => {
+    setSelectedLineId(lineId);
+    setSelectedWordIndex(0);
+  }, []);
+
+  const handleSyncModeChange = useCallback(
+    (mode: SyncMode) => {
+      setSyncMode(mode);
+      if (mode === "manual") {
+        setIsTapSyncActive(false);
+        if (!hasEnteredManualOnce) {
+          setHasEnteredManualOnce(true);
+          setMixer((prev) => ({ ...prev, playbackRate: 0.5 }));
+          preReviewSpeedRef.current = 0.5;
+        }
+        if (!selectedLineId && flatLines.length > 0) {
+          setSelectedLineId(flatLines[0].id);
+          setSelectedWordIndex(0);
+        }
+      } else if (isReviewing) {
+        setIsReviewing(false);
+        setMixer((prev) => ({ ...prev, playbackRate: preReviewSpeedRef.current || 1 }));
+      }
+    },
+    [hasEnteredManualOnce, selectedLineId, flatLines, isReviewing]
+  );
+
+  const handleUpdateWordTiming = useCallback(
+    (lineId: string, wordIdx: number, startMs: number, endMs: number) => {
+      pushUndo();
+      setStanzas((prev) =>
+        prev.map((s) => ({
+          ...s,
+          lines: s.lines.map((l) => {
+            if (l.id !== lineId) return l;
+            const nextWords = l.words.map((w, i) => {
+              if (i === wordIdx) {
+                return {
+                  ...w,
+                  startMs: Math.max(0, Math.round(startMs)),
+                  endMs: Math.max(Math.round(startMs) + 40, Math.round(endMs)),
+                  syncStatus: "manual" as const,
+                };
+              }
+              return w;
+            });
+            const minS = nextWords.length > 0 ? Math.min(l.startMs, nextWords[0].startMs) : startMs;
+            const maxE = nextWords.length > 0 ? Math.max(l.endMs, nextWords[nextWords.length - 1].endMs) : endMs;
+            return {
+              ...l,
+              startMs: minS,
+              endMs: Math.max(minS + 200, maxE),
+              words: nextWords,
+              timingPrecision: "word" as const,
+              syncStatus: "manual" as const,
+            };
+          }),
+        }))
+      );
+    },
+    [pushUndo]
+  );
+
+  const handleStampCurrent = useCallback(() => {
+    if (!hasAudio || flatLines.length === 0) return;
+    const nowMs = Math.max(0, Math.min(durationMs || 999999, Math.round(currentTimeMsRef.current)));
+    const idx = flatLines.findIndex((l) => l.id === selectedLineId);
+    const activeIdx = idx >= 0 ? idx : 0;
+    const target = flatLines[activeIdx];
+    const prevLine = activeIdx > 0 ? flatLines[activeIdx - 1] : null;
+    if (!target) return;
+
+    pushUndo();
+
+    if (manualGranularity === "word" && target.words.length > 0) {
+      const wIdx = Math.max(0, Math.min(target.words.length - 1, selectedWordIndex));
+      setStanzas((prev) =>
+        prev.map((s) => ({
+          ...s,
+          lines: s.lines.map((l) => {
+            if (l.id !== target.id) return l;
+            const words = l.words.map((w, i) => {
+              if (i === wIdx - 1 && nowMs > w.startMs + 40) {
+                return { ...w, endMs: Math.max(w.startMs + 40, nowMs - 15) };
+              }
+              if (i === wIdx) {
+                return {
+                  ...w,
+                  startMs: nowMs,
+                  endMs: Math.max(nowMs + 180, w.endMs > nowMs + 60 ? w.endMs : nowMs + 400),
+                  syncStatus: "manual" as const,
+                };
+              }
+              return w;
+            });
+            const nextStart = wIdx === 0 ? nowMs : Math.min(l.startMs, nowMs);
+            const nextEnd = Math.max(l.endMs, words[wIdx].endMs, nextStart + 250);
+            return {
+              ...l,
+              startMs: nextStart,
+              endMs: nextEnd,
+              words,
+              timingPrecision: "word" as const,
+              syncStatus: "manual" as const,
+            };
+          }),
+        }))
+      );
+      if (autoAdvance) {
+        if (wIdx + 1 < target.words.length) {
+          setSelectedWordIndex(wIdx + 1);
+        } else if (activeIdx + 1 < flatLines.length) {
+          setSelectedLineId(flatLines[activeIdx + 1].id);
+          setSelectedWordIndex(0);
+        }
+      }
+    } else {
+      const estEnd = Math.min(
+        durationMs || nowMs + 3200,
+        target.endMs > nowMs + 400 && getLineSyncStatus(target) !== "unsynced"
+          ? target.endMs
+          : nowMs + 3200
+      );
+      setStanzas((prev) =>
+        prev.map((s) => ({
+          ...s,
+          lines: s.lines.map((l) => {
+            if (
+              prevLine &&
+              l.id === prevLine.id &&
+              getLineSyncStatus(l) !== "unsynced" &&
+              nowMs > l.startMs + 200 &&
+              l.endMs > nowMs - 30
+            ) {
+              return {
+                ...rescaleLineWords(l, l.startMs, Math.max(l.startMs + 200, nowMs - 40)),
+                syncStatus: l.syncStatus ?? "manual",
+              };
+            }
+            if (l.id === target.id) {
+              return {
+                ...rescaleLineWords(l, nowMs, Math.max(nowMs + 400, estEnd)),
+                syncStatus: "manual" as const,
+              };
+            }
+            return l;
+          }),
+        }))
+      );
+      if (autoAdvance && activeIdx + 1 < flatLines.length) {
+        setSelectedLineId(flatLines[activeIdx + 1].id);
+        setSelectedWordIndex(0);
+      } else {
+        setSelectedLineId(target.id);
+      }
+    }
+
+    if (pauseAfterStamp) pausePlayback();
+  }, [
+    hasAudio,
+    durationMs,
+    flatLines,
+    selectedLineId,
+    selectedWordIndex,
+    manualGranularity,
+    autoAdvance,
+    pauseAfterStamp,
+    pushUndo,
+    pausePlayback,
+  ]);
+
+  const handleNudgeSelected = useCallback(
+    (deltaMs: number) => {
+      if (!selectedLineId) return;
+      const line = flatLines.find((l) => l.id === selectedLineId);
+      if (!line) return;
+      pushUndo();
+      if (manualGranularity === "word" && line.words[selectedWordIndex]) {
+        const w = line.words[selectedWordIndex];
+        const ns = Math.max(0, Math.min(durationMs || 999999, w.startMs + deltaMs));
+        const ne = Math.max(ns + 40, w.endMs + deltaMs);
+        setStanzas((prev) =>
+          prev.map((s) => ({
+            ...s,
+            lines: s.lines.map((l) => {
+              if (l.id !== selectedLineId) return l;
+              const words = l.words.map((item, i) =>
+                i === selectedWordIndex ? { ...item, startMs: ns, endMs: ne, syncStatus: "manual" as const } : item
+              );
+              return {
+                ...l,
+                startMs: Math.min(l.startMs, ns),
+                endMs: Math.max(l.endMs, ne),
+                words,
+                timingPrecision: "word" as const,
+                syncStatus: "manual" as const,
+              };
+            }),
+          }))
+        );
+      } else {
+        const ns = Math.max(0, Math.min((durationMs || 999999) - 200, line.startMs + deltaMs));
+        const ne = Math.max(ns + 200, Math.min(durationMs || 999999, line.endMs + deltaMs));
+        setStanzas((prev) =>
+          prev.map((s) => ({
+            ...s,
+            lines: s.lines.map((l) =>
+              l.id === selectedLineId
+                ? { ...rescaleLineWords(l, ns, ne), syncStatus: "manual" as const }
+                : l
+            ),
+          }))
+        );
+      }
+    },
+    [selectedLineId, selectedWordIndex, manualGranularity, flatLines, durationMs, pushUndo]
+  );
+
+  const handleSetStartToPlayhead = useCallback(() => {
+    if (!selectedLineId) return;
+    const nowMs = Math.round(currentTimeMsRef.current);
+    const line = flatLines.find((l) => l.id === selectedLineId);
+    if (!line) return;
+    pushUndo();
+    const end = Math.max(nowMs + 250, line.endMs);
+    handleUpdateLineTiming(selectedLineId, nowMs, Math.min(durationMs || end, end), "manual");
+  }, [selectedLineId, flatLines, durationMs, pushUndo, handleUpdateLineTiming]);
+
+  const handleSetEndToPlayhead = useCallback(() => {
+    if (!selectedLineId) return;
+    const nowMs = Math.round(currentTimeMsRef.current);
+    const line = flatLines.find((l) => l.id === selectedLineId);
+    if (!line) return;
+    pushUndo();
+    const start = Math.min(line.startMs, Math.max(0, nowMs - 250));
+    handleUpdateLineTiming(selectedLineId, start, Math.max(start + 250, nowMs), "manual");
+  }, [selectedLineId, flatLines, pushUndo, handleUpdateLineTiming]);
+
+  const handleResetLine = useCallback(
+    (lineId: string) => {
+      pushUndo();
+      setStanzas((prev) =>
+        prev.map((s) => ({
+          ...s,
+          lines: s.lines.map((l) =>
+            l.id === lineId
+              ? {
+                  ...l,
+                  startMs: 0,
+                  endMs: 0,
+                  words: l.words.map((w) => ({ ...w, startMs: 0, endMs: 0, syncStatus: "unsynced" as const })),
+                  timingPrecision: "line" as const,
+                  syncStatus: "unsynced" as const,
+                }
+              : l
+          ),
+        }))
+      );
+    },
+    [pushUndo]
+  );
+
+  const handleClearSelectedTimestamp = useCallback(() => {
+    if (!selectedLineId) return;
+    handleResetLine(selectedLineId);
+  }, [selectedLineId, handleResetLine]);
+
+  const handleResetAllTimestamps = useCallback(() => {
+    pushUndo();
     setStanzas((prev) =>
       prev.map((s) => ({
         ...s,
-        lines: s.lines.map((l) => (l.id === lineId ? rescaleLineWords(l, startMs, endMs) : l)),
+        lines: s.lines.map((l) => ({
+          ...l,
+          startMs: 0,
+          endMs: 0,
+          words: l.words.map((w) => ({ ...w, startMs: 0, endMs: 0, syncStatus: "unsynced" as const })),
+          timingPrecision: "line" as const,
+          syncStatus: "unsynced" as const,
+        })),
       }))
     );
-  }, []);
+    showNotice("info", "All lyric timestamps reset. Your lyrics text was preserved.");
+  }, [pushUndo, showNotice]);
+
+  const handleLoopSelectedLine = useCallback(() => {
+    const line = flatLines.find((l) => l.id === selectedLineId);
+    if (!line || !hasAudio) return;
+    const start = Math.max(0, (line.endMs > line.startMs ? line.startMs : currentTimeMsRef.current) - 1000);
+    const end = Math.min(
+      durationMs || start + 4000,
+      (line.endMs > line.startMs ? line.endMs : start + 2500) + 1000
+    );
+    if (end <= start + 150) return;
+    setLoopStartMs(Math.round(start));
+    setLoopEndMs(Math.round(end));
+    setLoopEnabled(true);
+    handleSeekMs(start);
+  }, [flatLines, selectedLineId, hasAudio, durationMs, handleSeekMs]);
+
+  const handleToggleReviewSync = useCallback(() => {
+    if (!isReviewing) {
+      preReviewSpeedRef.current = mixer.playbackRate;
+      setIsReviewing(true);
+      setMixer((prev) => ({ ...prev, playbackRate: 1 }));
+      if (!isPlayingRef.current && instBufferRef.current) {
+        startPlaybackFrom(currentTimeMsRef.current >= durationMs - 80 ? 0 : currentTimeMsRef.current);
+      }
+    } else {
+      setIsReviewing(false);
+      setMixer((prev) => ({ ...prev, playbackRate: preReviewSpeedRef.current || 0.5 }));
+    }
+  }, [isReviewing, mixer.playbackRate, durationMs, startPlaybackFrom]);
 
   const handleSplitLine = useCallback(
     (lineId: string) => {
@@ -1337,6 +2084,10 @@ export default function App() {
       const mod = e.ctrlKey || e.metaKey;
 
       if (e.key === "Escape") {
+        if (loopEnabledRef.current) {
+          setLoopEnabled(false);
+          return;
+        }
         setShortcutsOpen(false);
         setExportModalOpen(false);
         setIsTapSyncActive(false);
@@ -1377,15 +2128,32 @@ export default function App() {
       } else if (e.code === "Space") {
         e.preventDefault();
         handleTogglePlay();
+      } else if (e.key === "Enter" && syncMode === "manual") {
+        e.preventDefault();
+        handleStampCurrent();
+      } else if (e.code === "ArrowUp" && syncMode === "manual" && flatLines.length > 0) {
+        e.preventDefault();
+        const idx = flatLines.findIndex((l) => l.id === selectedLineId);
+        const nextIdx = Math.max(0, (idx >= 0 ? idx : 0) - 1);
+        setSelectedLineId(flatLines[nextIdx].id);
+        setSelectedWordIndex(0);
+      } else if (e.code === "ArrowDown" && syncMode === "manual" && flatLines.length > 0) {
+        e.preventDefault();
+        const idx = flatLines.findIndex((l) => l.id === selectedLineId);
+        const nextIdx = Math.min(flatLines.length - 1, (idx >= 0 ? idx : -1) + 1);
+        setSelectedLineId(flatLines[nextIdx].id);
+        setSelectedWordIndex(0);
       } else if ((e.key === "s" || e.key === "S") && isTapSyncActive) {
         e.preventDefault();
         handleTapStamp();
       } else if (e.code === "ArrowLeft" && hasAudio) {
         e.preventDefault();
-        handleSeekMs(currentTimeMsRef.current - (e.shiftKey ? 50 : 500));
+        const step = syncMode === "manual" ? (e.shiftKey ? 5000 : 1000) : e.shiftKey ? 50 : 500;
+        handleSeekMs(currentTimeMsRef.current - step);
       } else if (e.code === "ArrowRight" && hasAudio) {
         e.preventDefault();
-        handleSeekMs(currentTimeMsRef.current + (e.shiftKey ? 50 : 500));
+        const step = syncMode === "manual" ? (e.shiftKey ? 5000 : 1000) : e.shiftKey ? 50 : 500;
+        handleSeekMs(currentTimeMsRef.current + step);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1393,6 +2161,8 @@ export default function App() {
   }, [
     view,
     hasAudio,
+    syncMode,
+    flatLines,
     isTapSyncActive,
     selectedElement,
     selectedOverlayId,
@@ -1404,6 +2174,7 @@ export default function App() {
     handleDuplicateSelectedLine,
     handleDeleteLine,
     handleTogglePlay,
+    handleStampCurrent,
     handleTapStamp,
     handleSeekMs,
     pushUndo,
@@ -1678,6 +2449,7 @@ export default function App() {
             onUploadBgmFile={handleUploadBgmFile}
             onRemoveBgm={() => {
               bgmBufferRef.current = null;
+              assignBufferToElement(bgmElRef, bgmUrlRef, null);
               setBgmName(null);
             }}
             onCreateBedFromMp3={handleCreateBedFromMp3}
@@ -1694,13 +2466,17 @@ export default function App() {
             onRawLyricsChange={setRawLyrics}
             onImportLyricsFile={handleImportLyricsFile}
             onAutoDistribute={handleAutoDistribute}
-            onAiSyncLyrics={handleAiSyncLyrics}
+            onAiSyncLyrics={() => void handleAiSyncLyrics(false)}
             onAiTranscribe={handleAiTranscribe}
             isSyncing={isSyncing}
             isTranscribing={isTranscribing}
+            syncMode={syncMode}
+            onSyncModeChange={handleSyncModeChange}
+            preserveManualOnAi={preserveManualOnAi}
+            onPreserveManualOnAiChange={setPreserveManualOnAi}
             stanzas={stanzas}
             selectedLineId={selectedLineId}
-            onSelectLine={setSelectedLineId}
+            onSelectLine={handleSelectLineWithWordReset}
             onSeekMs={handleSeekMs}
             onUpdateLineText={(lineId, text) =>
               setStanzas((prev) =>
@@ -1826,7 +2602,10 @@ export default function App() {
           exportSettings={exportSettings}
           previewQuality={previewQuality}
           playbackRate={mixer.playbackRate}
-          onPlaybackRateChange={(rate) => setMixer((prev) => ({ ...prev, playbackRate: rate }))}
+          onPlaybackRateChange={(rate) => {
+            if (isReviewing) setIsReviewing(false);
+            setMixer((prev) => ({ ...prev, playbackRate: rate }));
+          }}
           songTitle={songTitle}
           songArtist={songArtist}
           backdropImage={backdropImage}
@@ -1877,33 +2656,132 @@ export default function App() {
         />
       </div>
 
-      {/* F. Resizable Multitrack Timeline */}
-      <TimelineEditor
-        hasAudio={hasAudio}
-        durationMs={durationMs}
-        currentTimeMs={currentTimeMs}
-        waveformPeaks={waveformPeaks}
-        bgmName={bgmName}
-        bgmOffsetMs={mixer.bgmOffsetMs}
-        stanzas={stanzas}
-        style={style}
-        branding={branding}
-        overlays={overlays}
-        trackStates={trackStates}
-        onToggleTrackProp={(track, prop) =>
-          setTrackStates((prev) => ({
-            ...prev,
-            [track]: { ...prev[track], [prop]: !prev[track][prop] },
-          }))
-        }
-        selectedLineId={selectedLineId}
-        selectedOverlayId={selectedOverlayId}
-        onSelectLine={setSelectedLineId}
-        onSelectOverlay={setSelectedOverlayId}
-        onSelectElement={setSelectedElement}
-        onSeekMs={handleSeekMs}
-        onUpdateLineTiming={handleUpdateLineTiming}
-      />
+      {/* F. Resizable Multitrack Timeline OR Manual Sync Workspace */}
+      {syncMode === "manual" ? (
+        <ManualSyncWorkspace
+          hasAudio={hasAudio}
+          isPlaying={isPlaying}
+          durationMs={durationMs}
+          currentTimeMs={currentTimeMs}
+          waveformPeaks={waveformPeaks}
+          stanzas={stanzas}
+          syncMode={syncMode}
+          onSyncModeChange={handleSyncModeChange}
+          granularity={manualGranularity}
+          onGranularityChange={(g) => {
+            setManualGranularity(g);
+            setSelectedWordIndex(0);
+          }}
+          selectedLineId={selectedLineId}
+          onSelectLine={handleSelectLineWithWordReset}
+          selectedWordIndex={selectedWordIndex}
+          onSelectWordIndex={setSelectedWordIndex}
+          playbackRate={mixer.playbackRate}
+          onPlaybackRateChange={(rate) => {
+            if (isReviewing) setIsReviewing(false);
+            setMixer((prev) => ({ ...prev, playbackRate: rate }));
+          }}
+          isReviewing={isReviewing}
+          onToggleReviewSync={handleToggleReviewSync}
+          autoAdvance={autoAdvance}
+          onAutoAdvanceChange={setAutoAdvance}
+          pauseAfterStamp={pauseAfterStamp}
+          onPauseAfterStampChange={setPauseAfterStamp}
+          preserveManualOnAi={preserveManualOnAi}
+          onPreserveManualOnAiChange={setPreserveManualOnAi}
+          loopEnabled={loopEnabled}
+          loopStartMs={loopStartMs}
+          loopEndMs={loopEndMs}
+          onSetLoopStart={(ms) => {
+            const clamped = Math.max(0, Math.min(durationMs || 999999, Math.round(ms)));
+            setLoopStartMs(clamped);
+            if (loopEndMs <= clamped + 100) {
+              setLoopEndMs(Math.min(durationMs || clamped + 3000, clamped + 3000));
+            }
+          }}
+          onSetLoopEnd={(ms) => {
+            const clamped = Math.max(0, Math.min(durationMs || 999999, Math.round(ms)));
+            setLoopEndMs(clamped);
+            if (clamped > loopStartMs + 100) setLoopEnabled(true);
+          }}
+          onToggleLoop={() => {
+            if (!loopEnabled && loopEndMs <= loopStartMs + 100) {
+              handleLoopSelectedLine();
+            } else {
+              setLoopEnabled((v) => !v);
+            }
+          }}
+          onClearLoop={() => {
+            setLoopEnabled(false);
+            setLoopStartMs(0);
+            setLoopEndMs(0);
+          }}
+          onLoopSelectedLine={handleLoopSelectedLine}
+          onTogglePlay={handleTogglePlay}
+          onSeekMs={handleSeekMs}
+          onStampCurrent={handleStampCurrent}
+          onUpdateLineText={(lineId, text) => {
+            pushUndo();
+            setStanzas((prev) =>
+              prev.map((s) => ({
+                ...s,
+                lines: s.lines.map((l) =>
+                  l.id === lineId
+                    ? { ...l, text, words: buildWordsForLine(text, l.startMs, l.endMs) }
+                    : l
+                ),
+              }))
+            );
+          }}
+          onUpdateLineTiming={handleUpdateLineTiming}
+          onUpdateWordTiming={handleUpdateWordTiming}
+          onNudgeSelected={handleNudgeSelected}
+          onSetStartToPlayhead={handleSetStartToPlayhead}
+          onSetEndToPlayhead={handleSetEndToPlayhead}
+          onClearSelectedTimestamp={handleClearSelectedTimestamp}
+          onResetLine={handleResetLine}
+          onResetAllTimestamps={handleResetAllTimestamps}
+          onDeleteLine={handleDeleteLine}
+          onGlobalOffsetMs={handleGlobalOffsetMs}
+          onRunAiSync={(onlySelected) => void handleAiSyncLyrics(Boolean(onlySelected))}
+          isAiSyncing={isSyncing}
+          canUndo={historyPast.length > 0}
+          canRedo={historyFuture.length > 0}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onSaveApply={() => {
+            persistCurrentProject();
+            showNotice("success", "Manual sync timestamps saved and applied to preview & export.");
+          }}
+        />
+      ) : (
+        <TimelineEditor
+          hasAudio={hasAudio}
+          durationMs={durationMs}
+          currentTimeMs={currentTimeMs}
+          waveformPeaks={waveformPeaks}
+          bgmName={bgmName}
+          bgmOffsetMs={mixer.bgmOffsetMs}
+          stanzas={stanzas}
+          style={style}
+          branding={branding}
+          overlays={overlays}
+          trackStates={trackStates}
+          onToggleTrackProp={(track, prop) =>
+            setTrackStates((prev) => ({
+              ...prev,
+              [track]: { ...prev[track], [prop]: !prev[track][prop] },
+            }))
+          }
+          selectedLineId={selectedLineId}
+          selectedOverlayId={selectedOverlayId}
+          onSelectLine={handleSelectLineWithWordReset}
+          onSelectOverlay={setSelectedOverlayId}
+          onSelectElement={setSelectedElement}
+          onSeekMs={handleSeekMs}
+          onUpdateLineTiming={handleUpdateLineTiming}
+        />
+      )}
 
       {/* Modals */}
       <ExportModal

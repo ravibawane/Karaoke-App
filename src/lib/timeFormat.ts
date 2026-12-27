@@ -230,3 +230,50 @@ export function exportToLRC(stanzas: LyricStanza[], title?: string): string {
       .join("\n")
   );
 }
+
+/** Derive backward-compatible sync status for older projects without explicit syncStatus */
+export function getLineSyncStatus(line: LyricLine): "unsynced" | "ai" | "manual" | "review" {
+  if (line.syncStatus) return line.syncStatus;
+  if (!Number.isFinite(line.startMs) || !Number.isFinite(line.endMs) || line.endMs <= line.startMs) {
+    return "unsynced";
+  }
+  if (line.timingPrecision === "word") return "ai";
+  return "review";
+}
+
+/** Validate lyric timestamps for reversed ranges, overlaps, and out-of-bounds timings */
+export function validateLyricTimings(
+  stanzas: LyricStanza[],
+  durationMs: number
+): Map<string, string[]> {
+  const issues = new Map<string, string[]>();
+  const flat = flattenLines(stanzas);
+
+  const add = (id: string, msg: string) => {
+    const arr = issues.get(id) ?? [];
+    arr.push(msg);
+    issues.set(id, arr);
+  };
+
+  for (let i = 0; i < flat.length; i++) {
+    const line = flat[i];
+    if (line.syncStatus === "unsynced") continue;
+    if (!Number.isFinite(line.startMs) || !Number.isFinite(line.endMs)) {
+      add(line.id, "Invalid timestamp");
+      continue;
+    }
+    if (line.startMs < 0) add(line.id, "Negative start time");
+    if (line.endMs <= line.startMs) add(line.id, "End time must be after start");
+    if (durationMs > 0 && line.endMs > durationMs + 50) {
+      add(line.id, "Exceeds audio duration");
+    }
+    if (i > 0) {
+      const prev = flat[i - 1];
+      if (prev.syncStatus !== "unsynced" && prev.endMs > line.startMs + 20) {
+        add(line.id, `Overlaps previous line by ${Math.round(prev.endMs - line.startMs)} ms`);
+      }
+    }
+  }
+  return issues;
+}
+

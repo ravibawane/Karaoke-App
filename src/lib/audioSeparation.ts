@@ -369,6 +369,66 @@ export function encodeWavBlob(buffer: AudioBuffer): Blob {
   return new Blob([arrayBuffer], { type: "audio/wav" });
 }
 
+/**
+ * Downmixes and resamples an AudioBuffer to a compact mono 16-bit WAV Blob
+ * sized to stay safely under reverse-proxy body limits for AI sync/transcription.
+ */
+export async function encodeAiSyncWavBlob(
+  buffer: AudioBuffer,
+  maxBytes = 3_000_000
+): Promise<Blob> {
+  const durationSec = Math.max(0.5, buffer.duration);
+  // Choose highest crisp sample rate that fits within maxBytes (2 bytes/sample mono)
+  const candidates = [16000, 12000, 8000, 6000];
+  let targetRate = 6000;
+  for (const rate of candidates) {
+    if (durationSec * rate * 2 + 44 <= maxBytes) {
+      targetRate = rate;
+      break;
+    }
+  }
+
+  const numFrames = Math.max(1, Math.floor(durationSec * targetRate));
+  const offCtx = new OfflineAudioContext(1, numFrames, targetRate);
+  const src = offCtx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(offCtx.destination);
+  src.start(0);
+  const mono = await offCtx.startRendering();
+
+  const samples = mono.getChannelData(0);
+  const dataSize = samples.length * 2;
+  const arrayBuffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(arrayBuffer);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataSize, true);
+
+  let offset = 44;
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+
+  return new Blob([arrayBuffer], { type: "audio/wav" });
+}
+
 /** Synthesizes a clean stereo demo track + matching timed stanzas so users can test immediately */
 export async function createDemoProject(): Promise<{
   title: string;

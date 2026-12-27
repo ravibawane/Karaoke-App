@@ -8,8 +8,10 @@ interface ShortcutsModalProps {
 
 const SHORTCUTS = [
   { group: "Playback", key: "Space", desc: "Play / Pause preview" },
-  { group: "Playback", key: "← / →", desc: "Seek backward / forward 500 ms" },
-  { group: "Playback", key: "Shift + ← / →", desc: "Fine seek backward / forward 50 ms" },
+  { group: "Playback", key: "← / →", desc: "Seek ±1s (Manual Sync) or ±500 ms" },
+  { group: "Playback", key: "Shift + ← / →", desc: "Seek ±5s (Manual Sync) or ±50 ms" },
+  { group: "Manual Sync", key: "Enter", desc: "Capture timestamp for active lyric or word" },
+  { group: "Manual Sync", key: "↑ / ↓", desc: "Select previous / next lyric line" },
   { group: "Sync", key: "S", desc: "Stamp active lyric line during Tap-to-Sync" },
   { group: "Editing", key: "Ctrl / ⌘ + Z", desc: "Undo last edit" },
   { group: "Editing", key: "Ctrl / ⌘ + Shift + Z", desc: "Redo last edit" },
@@ -17,7 +19,7 @@ const SHORTCUTS = [
   { group: "Editing", key: "Ctrl / ⌘ + D", desc: "Duplicate selected lyric line" },
   { group: "Project", key: "Ctrl / ⌘ + S", desc: "Save project immediately" },
   { group: "Project", key: "Ctrl / ⌘ + E", desc: "Open Export Video dialog" },
-  { group: "General", key: "Escape", desc: "Close open modal or stop Tap-to-Sync" },
+  { group: "General", key: "Escape", desc: "Exit A–B loop, close modal, or stop Tap-to-Sync" },
 ];
 
 export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {

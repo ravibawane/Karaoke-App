@@ -20,7 +20,7 @@ import {
   Zap,
 } from "lucide-react";
 import { BUILT_IN_TEMPLATES } from "../lib/templates";
-import { formatMs } from "../lib/timeFormat";
+import { formatMs, getLineSyncStatus } from "../lib/timeFormat";
 import {
   GENERATED_BACKDROPS,
   GRADIENT_PRESETS,
@@ -39,6 +39,8 @@ import {
   type SelectedElementType,
   type SeparationMode,
   type SingerRole,
+  type SyncMode,
+  type SyncStatus,
 } from "../types/karaoke";
 
 interface LeftContentPanelProps {
@@ -90,6 +92,10 @@ interface LeftContentPanelProps {
   onAiTranscribe: () => void;
   isSyncing: boolean;
   isTranscribing: boolean;
+  syncMode?: SyncMode;
+  onSyncModeChange?: (mode: SyncMode) => void;
+  preserveManualOnAi?: boolean;
+  onPreserveManualOnAiChange?: (v: boolean) => void;
   stanzas: LyricStanza[];
   selectedLineId: string | null;
   onSelectLine: (id: string) => void;
@@ -141,6 +147,13 @@ const TOOL_TITLES: Record<LeftToolId, string> = {
   effects: "Visual Effects",
   branding: "Branding",
   settings: "Project Settings",
+};
+
+const SYNC_STATUS_DOT: Record<SyncStatus, { dot: string; label: string }> = {
+  unsynced: { dot: "bg-[#64748B]", label: "Not synced" },
+  ai: { dot: "bg-[#8B5CF6]", label: "AI synced" },
+  manual: { dot: "bg-[#34D399]", label: "Manual" },
+  review: { dot: "bg-amber-400", label: "Needs review" },
 };
 
 export function LeftContentPanel(props: LeftContentPanelProps) {
@@ -579,6 +592,41 @@ export function LeftContentPanel(props: LeftContentPanelProps) {
         {/* === LYRICS === */}
         {activeTool === "lyrics" && (
           <>
+            {/* Sync Mode Selector: AI Sync vs Manual Sync */}
+            {props.onSyncModeChange && (
+              <div className="space-y-1">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#A1A1AA]">
+                  Synchronization Mode
+                </div>
+                <div className="grid grid-cols-2 gap-1 p-0.5 rounded-md bg-[#222632] border border-[#303442]">
+                  <button
+                    type="button"
+                    onClick={() => props.onSyncModeChange?.("ai")}
+                    className={`h-7 px-2 rounded text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                      (props.syncMode ?? "ai") === "ai"
+                        ? "bg-[#8B5CF6] text-white"
+                        : "text-[#A1A1AA] hover:text-[#F8FAFC]"
+                    }`}
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    AI Sync Lyrics
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => props.onSyncModeChange?.("manual")}
+                    className={`h-7 px-2 rounded text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                      props.syncMode === "manual"
+                        ? "bg-[#34D399] text-[#0D0F15]"
+                        : "text-[#A1A1AA] hover:text-[#F8FAFC]"
+                    }`}
+                  >
+                    <AudioLines className="w-3 h-3" />
+                    Manual Sync
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-1.5">
               <input
                 value={props.songTitle}
@@ -650,6 +698,17 @@ export function LeftContentPanel(props: LeftContentPanelProps) {
                     Even Spacing
                   </button>
                 </div>
+                {props.onPreserveManualOnAiChange && (
+                  <label className="flex items-center justify-between text-[10px] text-[#A1A1AA] px-0.5 cursor-pointer">
+                    <span>Preserve manual timestamps</span>
+                    <input
+                      type="checkbox"
+                      checked={props.preserveManualOnAi ?? true}
+                      onChange={(e) => props.onPreserveManualOnAiChange?.(e.target.checked)}
+                      className="accent-[#8B5CF6]"
+                    />
+                  </label>
+                )}
                 <button
                   type="button"
                   disabled={props.isSyncing || !props.hasAudio || !props.rawLyrics.trim()}
@@ -758,6 +817,16 @@ export function LeftContentPanel(props: LeftContentPanelProps) {
                                 {formatMs(line.startMs)} → {formatMs(line.endMs)}
                               </button>
                               <div className="flex items-center gap-1">
+                                {(() => {
+                                  const status = getLineSyncStatus(line);
+                                  const meta = SYNC_STATUS_DOT[status];
+                                  return (
+                                    <span
+                                      title={meta.label}
+                                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${meta.dot}`}
+                                    />
+                                  );
+                                })()}
                                 <span
                                   className={`px-1 rounded text-[8px] uppercase ${
                                     line.timingPrecision === "word"

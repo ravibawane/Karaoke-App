@@ -13,6 +13,22 @@ const app = express();
 
 app.use(express.json({ limit: "35mb" }));
 
+// Guarantee JSON responses for body-parser errors (e.g., payload too large / malformed JSON)
+app.use((err: { status?: number; type?: string; message?: string }, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (!err) return next();
+  if (req.path.startsWith("/api/")) {
+    if (err.type === "entity.too.large" || err.status === 413) {
+      return res.status(413).json({
+        error: "Audio payload is too large for AI sync. Please use a shorter or more compressed track.",
+      });
+    }
+    return res.status(err.status && err.status >= 400 ? err.status : 400).json({
+      error: err.message || "Invalid request payload.",
+    });
+  }
+  return next(err);
+});
+
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   httpOptions: { headers: { "User-Agent": "aistudio-build" } },
@@ -211,77 +227,126 @@ app.post("/api/sync-lyrics", async (req, res) => {
         ? mimeType
         : "audio/mp3";
 
-    const interaction = await ai.interactions.create({
-      model: "gemini-helium",
-      system_instruction:
-        "You are a precision karaoke lyric timing engineer. Listen carefully to the supplied audio track and align every single provided lyric line—and every word inside each line—to exact millisecond timestamps (startMs, endMs) where the vocalist actually sings them. Respect blank lines in the lyrics as stanza boundaries (keeping 2 to 4 lines per stanza for clean two-stanza karaoke display). All timestamps must lie within [0, totalDurationMs] and remain strictly chronological without overlapping.",
-      input: [
-        {
-          type: "audio",
-          data: audioBase64,
-          mime_type: safeMime,
-        },
-        {
-          type: "text",
-          text: `Song title: ${songTitle || "Untitled"}\nTotal track duration: ${durMs} ms (${(durMs / 1000).toFixed(2)} s)\n\nLyrics to synchronize verbatim:\n${lyrics.trim()}`,
-        },
-      ],
-      generation_config: {
-        thinking_level: "medium",
+    const syncInput = [
+      {
+        type: "audio" as const,
+        data: audioBase64,
+        mime_type: safeMime,
       },
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            stanzas: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  label: { type: "string" },
-                  lines: {
-                    type: "array",
-                    items: {
-                      type: "object",
-                      properties: {
-                        text: { type: "string" },
-                        startMs: { type: "integer" },
-                        endMs: { type: "integer" },
-                        words: {
-                          type: "array",
-                          items: {
-                            type: "object",
-                            properties: {
-                              text: { type: "string" },
-                              startMs: { type: "integer" },
-                              endMs: { type: "integer" },
-                            },
-                            required: ["text", "startMs", "endMs"],
+      {
+        type: "text" as const,
+        text: `Song title: ${songTitle || "Untitled"}\nTotal track duration: ${durMs} ms (${(durMs / 1000).toFixed(2)} s)\n\nLyrics to synchronize verbatim:\n${lyrics.trim()}`,
+      },
+    ];
+
+    const systemInstruction =
+      "You are a precision karaoke lyric timing engineer. Listen carefully to the supplied audio track and align every single provided lyric line—and every word inside each line—to exact millisecond timestamps (startMs, endMs) where the vocalist actually sings them. Respect blank lines in the lyrics as stanza boundaries (keeping 2 to 4 lines per stanza for clean two-stanza karaoke display). All timestamps must lie within [0, totalDurationMs] and remain strictly chronological without overlapping.";
+
+    const responseFormat = {
+      type: "text" as const,
+      mime_type: "application/json" as const,
+      schema: {
+        type: "object",
+        properties: {
+          stanzas: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                label: { type: "string" },
+                lines: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    properties: {
+                      text: { type: "string" },
+                      startMs: { type: "integer" },
+                      endMs: { type: "integer" },
+                      words: {
+                        type: "array",
+                        items: {
+                          type: "object",
+                          properties: {
+                            text: { type: "string" },
+                            startMs: { type: "integer" },
+                            endMs: { type: "integer" },
                           },
+                          required: ["text", "startMs", "endMs"],
                         },
                       },
-                      required: ["text", "startMs", "endMs"],
                     },
+                    required: ["text", "startMs", "endMs"],
                   },
                 },
-                required: ["label", "lines"],
               },
+              required: ["label", "lines"],
             },
           },
-          required: ["stanzas"],
         },
+        required: ["stanzas"],
       },
-      store: false,
-    });
+    };
 
-    const jsonStr = interaction.output_text?.trim();
-    if (!jsonStr) {
+    const callModelWithTimeout = async (model: string, timeoutMs: number, useThinkingLow: boolean) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          ai.interactions.create({
+            model,
+            system_instruction: systemInstruction,
+            input: syncInput,
+            ...(useThinkingLow ? { generation_config: { thinking_level: "low" as const } } : {}),
+            response_format: responseFormat,
+            store: false,
+          }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              const err = new Error("Model timed out while synchronizing lyrics.") as Error & { status?: number };
+              err.status = 504;
+              reject(err);
+            }, timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    let interaction;
+    try {
+      // Fast primary pass; fall back cleanly if gemini-helium is overloaded/slow
+      interaction = await callModelWithTimeout("gemini-helium", 20000, true);
+    } catch (primaryErr) {
+      const pe = primaryErr as { status?: number; message?: string };
+      const shouldFallback =
+        pe?.status === 503 ||
+        pe?.status === 504 ||
+        pe?.status === 429 ||
+        String(pe?.message || "").includes("high demand") ||
+        String(pe?.message || "").includes("timed out");
+      if (!shouldFallback) throw primaryErr;
+      interaction = await callModelWithTimeout("gemini-3.5-flash-lite", 40000, false);
+    }
+
+    const rawOutput = interaction.output_text?.trim();
+    if (!rawOutput) {
       return res.status(502).json({ error: "AI returned an empty synchronization payload." });
     }
 
-    const parsed = JSON.parse(jsonStr) as { stanzas?: SyncStanza[] };
+    const cleanedJson = rawOutput
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+
+    let parsed: { stanzas?: SyncStanza[] };
+    try {
+      parsed = JSON.parse(cleanedJson) as { stanzas?: SyncStanza[] };
+    } catch {
+      return res.status(502).json({
+        error: "AI returned an unexpected format while synchronizing lyrics. Please try again.",
+      });
+    }
+
     const stanzas = sanitizeStanzas(Array.isArray(parsed.stanzas) ? parsed.stanzas : [], durMs);
     if (stanzas.length === 0) {
       return res.status(422).json({ error: "Could not align lyrics to this audio track." });
@@ -292,6 +357,11 @@ app.post("/api/sync-lyrics", async (req, res) => {
     const payload = getApiErrorPayload(err);
     return res.status(payload.status).json({ error: payload.message });
   }
+});
+
+// Ensure unknown /api/* routes always return JSON instead of SPA HTML
+app.all("/api/*", (_req, res) => {
+  res.status(404).json({ error: "API endpoint not found." });
 });
 
 async function startServer() {
