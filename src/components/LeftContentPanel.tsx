@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import {
   AudioLines,
+  BookmarkCheck,
   BookmarkPlus,
   Download,
   FileAudio,
@@ -10,15 +11,21 @@ import {
   Loader2,
   PanelLeftClose,
   Plus,
+  Redo2,
+  RotateCcw,
   Scissors,
+  Search,
+  Sliders,
   Sparkles,
   Trash2,
+  Undo2,
   Upload,
   Volume2,
   VolumeX,
   Wand2,
   Zap,
 } from "lucide-react";
+import { resolveLineStyle } from "../lib/canvasRenderer";
 import { BUILT_IN_TEMPLATES } from "../lib/templates";
 import { formatMs, getLineSyncStatus } from "../lib/timeFormat";
 import {
@@ -29,12 +36,15 @@ import {
   SEPARATION_MODES,
   type BrandingSettings,
   type ExportSettings,
+  type FiveStemMixerState,
   type LeftToolId,
+  type LyricLine,
   type LyricStanza,
   type LyricStyle,
   type MixerSettings,
   type OverlayTextItem,
   type ProjectAsset,
+  type SavedLyricsRecord,
   type SavedTemplate,
   type SelectedElementType,
   type SeparationMode,
@@ -78,6 +88,9 @@ interface LeftContentPanelProps {
   onNormalizeAudio: () => void;
   onDetectSilence: () => void;
   silenceSummary: string | null;
+  onOpenStemStudio?: () => void;
+  hasFiveStems?: boolean;
+  fiveStemMixer?: FiveStemMixerState;
 
   // Lyrics
   songTitle: string;
@@ -88,6 +101,10 @@ interface LeftContentPanelProps {
   onRawLyricsChange: (v: string) => void;
   onImportLyricsFile: (file: File) => void;
   onAutoDistribute: () => void;
+  savedLyrics?: SavedLyricsRecord[];
+  onSaveCurrentLyrics?: (titleOverride?: string, artistOverride?: string) => void;
+  onLoadSavedLyrics?: (record: SavedLyricsRecord, includeTimestamps: boolean) => void;
+  onDeleteSavedLyrics?: (id: string) => void;
   onAiSyncLyrics: () => void;
   onAiTranscribe: () => void;
   isSyncing: boolean;
@@ -109,9 +126,19 @@ interface LeftContentPanelProps {
   onAddStanza: () => void;
   onUpdateStanzaStyle: (
     stanzaId: string,
-    patch: Partial<Pick<LyricStanza, "singerRole" | "activeColor" | "inactiveColor" | "fontFamily">>
+    patch: Partial<Pick<LyricStanza, "singerRole" | "activeColor" | "inactiveColor" | "fontFamily">>,
+    clearLineOverrides?: boolean
   ) => void;
+  onUpdateLineStyle?: (
+    lineId: string,
+    patch: Partial<Pick<LyricLine, "singerRole" | "activeColor" | "inactiveColor" | "fontFamily">>
+  ) => void;
+  onDeleteStanza?: (stanzaId: string) => void;
   onUpdateStanzaLabel: (stanzaId: string, label: string) => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
 
   // Text Overlays
   overlays: OverlayTextItem[];
@@ -164,7 +191,8 @@ export function LeftContentPanel(props: LeftContentPanelProps) {
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
   const [bedMode, setBedMode] = useState<SeparationMode>("deep_karaoke");
-  const [lyricsSubTab, setLyricsSubTab] = useState<"editor" | "stanzas">("stanzas");
+  const [lyricsSubTab, setLyricsSubTab] = useState<"editor" | "stanzas" | "saved">("stanzas");
+  const [savedLyricsSearch, setSavedLyricsSearch] = useState("");
   const [offsetInput, setOffsetInput] = useState("250");
   const [newTplName, setNewTplName] = useState("");
   const [saveTplOpen, setSaveTplOpen] = useState(false);
@@ -335,9 +363,66 @@ export function LeftContentPanel(props: LeftContentPanelProps) {
 
             {/* Separation Modes */}
             <div className="space-y-1.5">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#A1A1AA]">
-                Vocal Removal Mode
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#A1A1AA]">
+                  Vocal Removal Mode
+                </span>
+                <span className="text-[9px] font-bold tracking-wider px-1.5 py-0.5 rounded bg-[#141720] border border-[#303442] text-[#EAB308]">
+                  5 STEMS
+                </span>
               </div>
+
+              {props.onOpenStemStudio && (
+                <button
+                  type="button"
+                  disabled={!props.hasAudio}
+                  onClick={props.onOpenStemStudio}
+                  className="w-full p-2.5 rounded-lg bg-[#0D0F15] hover:bg-[#141720] border border-[#303442] hover:border-[#EAB308]/60 text-left transition-colors cursor-pointer disabled:opacity-45 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <div className="w-6 h-6 rounded-md bg-gradient-to-br from-[#FACC15] via-[#22C55E] to-[#8B5CF6] flex items-center justify-center shrink-0">
+                        <Sliders className="w-3.5 h-3.5 text-[#0A0C12]" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-semibold text-[#F8FAFC] truncate">
+                          Open 5-Stem Vocal Studio
+                        </div>
+                        <div className="text-[9.5px] text-[#94A3B8] truncate">
+                          {props.hasFiveStems
+                            ? "Custom stem mix ready · Click to tweak"
+                            : "Lead, Backing, Bass, Drums & Other"}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-5 gap-1">
+                    {[
+                      { label: "Lead", color: "#FACC15", val: props.fiveStemMixer?.stems.leadVocals.volume ?? 0 },
+                      { label: "Back", color: "#F59E0B", val: props.fiveStemMixer?.stems.backingVocals.volume ?? 0.4 },
+                      { label: "Bass", color: "#FB923C", val: props.fiveStemMixer?.stems.bass.volume ?? 1 },
+                      { label: "Drums", color: "#22C55E", val: props.fiveStemMixer?.stems.drums.volume ?? 1 },
+                      { label: "Other", color: "#A78BFA", val: props.fiveStemMixer?.stems.other.volume ?? 1 },
+                    ].map((s) => (
+                      <div key={s.label} className="space-y-1">
+                        <div className="h-1 rounded-full bg-[#222632] overflow-hidden">
+                          <div
+                            className="h-full rounded-full"
+                            style={{
+                              width: `${Math.min(100, (s.val / 1.5) * 100)}%`,
+                              backgroundColor: s.color,
+                            }}
+                          />
+                        </div>
+                        <div className="text-[8px] font-medium text-[#94A3B8] text-center">
+                          {s.label}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </button>
+              )}
+
               {SEPARATION_MODES.map((mode) => {
                 const active = props.separationMode === mode.id;
                 return (
@@ -646,33 +731,221 @@ export function LeftContentPanel(props: LeftContentPanelProps) {
               <button
                 type="button"
                 onClick={() => setLyricsSubTab("stanzas")}
-                className={`flex-1 h-6 rounded text-[11px] font-medium cursor-pointer ${
+                className={`flex-1 h-6 rounded text-[10px] font-medium cursor-pointer ${
                   lyricsSubTab === "stanzas" ? "bg-[#292D3B] text-[#F8FAFC]" : "text-[#A1A1AA]"
                 }`}
               >
-                Synced Stanzas
+                Synced
               </button>
               <button
                 type="button"
                 onClick={() => setLyricsSubTab("editor")}
-                className={`flex-1 h-6 rounded text-[11px] font-medium cursor-pointer ${
+                className={`flex-1 h-6 rounded text-[10px] font-medium cursor-pointer ${
                   lyricsSubTab === "editor" ? "bg-[#292D3B] text-[#F8FAFC]" : "text-[#A1A1AA]"
                 }`}
               >
                 Paste / Import
               </button>
+              <button
+                type="button"
+                onClick={() => setLyricsSubTab("saved")}
+                className={`flex-1 h-6 rounded text-[10px] font-medium cursor-pointer ${
+                  lyricsSubTab === "saved" ? "bg-[#292D3B] text-[#F8FAFC]" : "text-[#A1A1AA]"
+                }`}
+              >
+                Saved ({props.savedLyrics?.length ?? 0})
+              </button>
             </div>
 
-            {lyricsSubTab === "editor" ? (
+            {lyricsSubTab === "saved" ? (
+              <div className="space-y-2.5">
+                {/* Save Current Song Card */}
+                <div className="p-2.5 rounded-md bg-[#222632] border border-[#303442] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-semibold text-[#F8FAFC] truncate">
+                        {props.songTitle.trim() || "Untitled Song"}
+                      </div>
+                      <div className="text-[10px] text-[#A1A1AA] truncate">
+                        {props.songArtist.trim() || "No artist"} ·{" "}
+                        {props.rawLyrics.trim()
+                          ? `${props.rawLyrics.split(/\r?\n/).filter((l) => l.trim()).length} lines`
+                          : props.stanzas.reduce((sum, s) => sum + s.lines.length, 0) > 0
+                          ? `${props.stanzas.reduce((sum, s) => sum + s.lines.length, 0)} lines`
+                          : "No lyrics yet"}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={
+                        !props.onSaveCurrentLyrics ||
+                        (!props.rawLyrics.trim() &&
+                          props.stanzas.reduce((sum, s) => sum + s.lines.length, 0) === 0)
+                      }
+                      onClick={() => props.onSaveCurrentLyrics?.()}
+                      className="h-7 px-2.5 rounded bg-[#34D399]/15 hover:bg-[#34D399]/25 border border-[#34D399]/50 text-[10px] font-semibold text-[#34D399] flex items-center gap-1 shrink-0 disabled:opacity-40 cursor-pointer"
+                    >
+                      <BookmarkPlus className="w-3.5 h-3.5" />
+                      Save
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-[#A1A1AA]/90">
+                    Stores the lyrics text plus any synced timestamps and singer colors for reuse.
+                  </p>
+                </div>
+
+                {/* Search Box */}
+                {(props.savedLyrics?.length ?? 0) > 0 && (
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-[#A1A1AA] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      value={savedLyricsSearch}
+                      onChange={(e) => setSavedLyricsSearch(e.target.value)}
+                      placeholder="Search saved songs or lyrics..."
+                      className="w-full h-7 pl-8 pr-2 rounded bg-[#222632] border border-[#303442] text-[11px] text-[#F8FAFC] focus:outline-none focus:border-[#8B5CF6]"
+                    />
+                  </div>
+                )}
+
+                {/* Saved List */}
+                {(() => {
+                  const all = props.savedLyrics ?? [];
+                  const q = savedLyricsSearch.trim().toLowerCase();
+                  const filtered = q
+                    ? all.filter(
+                        (item) =>
+                          item.title.toLowerCase().includes(q) ||
+                          item.artist.toLowerCase().includes(q) ||
+                          item.rawLyrics.toLowerCase().includes(q)
+                      )
+                    : all;
+
+                  if (all.length === 0) {
+                    return (
+                      <div className="p-4 rounded-md bg-[#222632]/60 border border-dashed border-[#303442] text-center space-y-1">
+                        <BookmarkCheck className="w-5 h-5 text-[#A1A1AA]/60 mx-auto" />
+                        <div className="text-[11px] font-medium text-[#F8FAFC]">
+                          No saved lyrics yet
+                        </div>
+                        <p className="text-[10px] text-[#A1A1AA]">
+                          Paste or import lyrics, then click Save to build your reusable song library.
+                        </p>
+                      </div>
+                    );
+                  }
+
+                  if (filtered.length === 0) {
+                    return (
+                      <div className="p-3 rounded bg-[#222632]/60 border border-[#303442] text-[11px] text-[#A1A1AA] text-center">
+                        No saved lyrics match "{savedLyricsSearch}".
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div className="space-y-1.5">
+                      {filtered.map((item) => {
+                        const firstLine =
+                          item.rawLyrics
+                            .split(/\r?\n/)
+                            .map((l) => l.trim())
+                            .find(Boolean) || "";
+                        return (
+                          <div
+                            key={item.id}
+                            className="p-2 rounded-md bg-[#222632] border border-[#303442] hover:border-[#4B5164] space-y-1.5"
+                          >
+                            <div className="flex items-start justify-between gap-1.5">
+                              <div className="min-w-0 flex-1">
+                                <div className="text-[11px] font-semibold text-[#F8FAFC] truncate">
+                                  {item.title}
+                                </div>
+                                <div className="flex items-center gap-1.5 text-[9px] text-[#A1A1AA] mt-0.5 flex-wrap">
+                                  {item.artist && <span className="truncate max-w-[95px]">{item.artist}</span>}
+                                  <span>{item.lineCount} lines</span>
+                                  <span
+                                    className={`px-1 py-0.5 rounded font-medium ${
+                                      item.hasTimestamps
+                                        ? "bg-[#34D399]/15 text-[#34D399]"
+                                        : "bg-[#303442] text-[#A1A1AA]"
+                                    }`}
+                                  >
+                                    {item.hasTimestamps ? "Synced" : "Text"}
+                                  </span>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                title="Delete saved lyrics"
+                                onClick={() => props.onDeleteSavedLyrics?.(item.id)}
+                                className="w-5 h-5 rounded hover:bg-[#FB7185]/15 text-[#A1A1AA] hover:text-[#FB7185] flex items-center justify-center shrink-0 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                            {firstLine && (
+                              <p className="text-[10px] text-[#A1A1AA] truncate italic">
+                                “{firstLine}”
+                              </p>
+                            )}
+                            <div className="flex items-center gap-1.5 pt-0.5">
+                              {item.hasTimestamps && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    props.onLoadSavedLyrics?.(item, true);
+                                    setLyricsSubTab("stanzas");
+                                  }}
+                                  className="flex-1 h-6 rounded bg-[#8B5CF6] hover:bg-[#7C3AED] text-[10px] font-semibold text-white cursor-pointer"
+                                >
+                                  Load w/ Sync
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  props.onLoadSavedLyrics?.(item, false);
+                                  setLyricsSubTab("editor");
+                                }}
+                                className={`${
+                                  item.hasTimestamps ? "px-2" : "flex-1"
+                                } h-6 rounded bg-[#292D3B] hover:bg-[#303442] border border-[#303442] text-[10px] font-medium text-[#F8FAFC] cursor-pointer`}
+                              >
+                                Load Text
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+              </div>
+            ) : lyricsSubTab === "editor" ? (
               <div className="space-y-2">
-                <button
-                  type="button"
-                  onClick={() => lyricFileRef.current?.click()}
-                  className="w-full h-8 rounded bg-[#222632] hover:bg-[#292D3B] border border-[#303442] text-[11px] font-medium text-[#F8FAFC] flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <FileUp className="w-3.5 h-3.5 text-[#A78BFA]" />
-                  Import LRC / SRT / TXT
-                </button>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => lyricFileRef.current?.click()}
+                    className="h-8 px-2 rounded bg-[#222632] hover:bg-[#292D3B] border border-[#303442] text-[10px] font-medium text-[#F8FAFC] flex items-center justify-center gap-1 cursor-pointer"
+                  >
+                    <FileUp className="w-3.5 h-3.5 text-[#A78BFA] shrink-0" />
+                    Import File
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      !props.onSaveCurrentLyrics ||
+                      (!props.rawLyrics.trim() &&
+                        props.stanzas.reduce((sum, s) => sum + s.lines.length, 0) === 0)
+                    }
+                    onClick={() => props.onSaveCurrentLyrics?.()}
+                    className="h-8 px-2 rounded bg-[#222632] hover:bg-[#292D3B] border border-[#34D399]/40 text-[10px] font-medium text-[#34D399] flex items-center justify-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    <BookmarkPlus className="w-3.5 h-3.5 shrink-0" />
+                    Save to Library
+                  </button>
+                </div>
                 <textarea
                   value={props.rawLyrics}
                   onChange={(e) => props.onRawLyricsChange(e.target.value)}
@@ -721,17 +994,18 @@ export function LeftContentPanel(props: LeftContentPanelProps) {
               </div>
             ) : (
               <div className="space-y-2.5">
-                {/* Global Timing Offset */}
+                {/* Global Timing Offset + Save / Undo / Redo */}
                 <div className="flex items-center gap-1 p-1.5 rounded bg-[#222632] border border-[#303442]">
                   <span className="text-[10px] text-[#A1A1AA] pl-1 shrink-0">Shift (ms)</span>
                   <input
                     type="number"
                     value={offsetInput}
                     onChange={(e) => setOffsetInput(e.target.value)}
-                    className="w-16 h-6 px-1.5 rounded bg-[#191C25] border border-[#303442] text-[10px] font-mono text-[#F8FAFC]"
+                    className="w-14 h-6 px-1.5 rounded bg-[#191C25] border border-[#303442] text-[10px] font-mono text-[#F8FAFC]"
                   />
                   <button
                     type="button"
+                    title="Shift earlier"
                     onClick={() => props.onGlobalOffsetMs(-Math.abs(Number(offsetInput) || 250))}
                     className="flex-1 h-6 rounded bg-[#292D3B] hover:bg-[#303442] text-[10px] font-mono text-[#F8FAFC] cursor-pointer"
                   >
@@ -739,59 +1013,126 @@ export function LeftContentPanel(props: LeftContentPanelProps) {
                   </button>
                   <button
                     type="button"
+                    title="Shift later"
                     onClick={() => props.onGlobalOffsetMs(Math.abs(Number(offsetInput) || 250))}
                     className="flex-1 h-6 rounded bg-[#292D3B] hover:bg-[#303442] text-[10px] font-mono text-[#F8FAFC] cursor-pointer"
                   >
                     +
                   </button>
+                  {props.onUndo && (
+                    <button
+                      type="button"
+                      title="Undo (Ctrl+Z)"
+                      disabled={!props.canUndo}
+                      onClick={props.onUndo}
+                      className="w-6 h-6 rounded bg-[#191C25] hover:bg-[#292D3B] border border-[#303442] text-[#F8FAFC] disabled:opacity-35 flex items-center justify-center shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <Undo2 className="w-3 h-3" />
+                    </button>
+                  )}
+                  {props.onRedo && (
+                    <button
+                      type="button"
+                      title="Redo (Ctrl+Shift+Z)"
+                      disabled={!props.canRedo}
+                      onClick={props.onRedo}
+                      className="w-6 h-6 rounded bg-[#191C25] hover:bg-[#292D3B] border border-[#303442] text-[#F8FAFC] disabled:opacity-35 flex items-center justify-center shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <Redo2 className="w-3 h-3" />
+                    </button>
+                  )}
+                  {props.onSaveCurrentLyrics && (
+                    <button
+                      type="button"
+                      title="Save lyrics & timestamps to library"
+                      disabled={
+                        !props.rawLyrics.trim() &&
+                        props.stanzas.reduce((sum, s) => sum + s.lines.length, 0) === 0
+                      }
+                      onClick={() => props.onSaveCurrentLyrics?.()}
+                      className="w-6 h-6 rounded bg-[#191C25] hover:bg-[#34D399]/15 border border-[#303442] text-[#34D399] disabled:opacity-35 flex items-center justify-center shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <BookmarkPlus className="w-3 h-3" />
+                    </button>
+                  )}
                 </div>
 
                 {props.stanzas.map((stanza) => {
                   const role = stanza.singerRole || "duet";
+                  const lineColors = stanza.lines.map((l) =>
+                    resolveLineStyle(stanza, l, props.style).activeColor.toLowerCase()
+                  );
+                  const hasMixedLines = new Set(lineColors).size > 1;
+                  const maleColor = props.style.singerPresets.male.activeColor;
+                  const femaleColor = props.style.singerPresets.female.activeColor;
+                  const duetColor = props.style.singerPresets.duet.activeColor;
                   return (
                     <div
                       key={stanza.id}
                       className="rounded-md bg-[#222632] border border-[#303442] p-2 space-y-1.5"
                     >
-                      <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center justify-between gap-1">
                         <input
                           value={stanza.label}
                           onChange={(e) => props.onUpdateStanzaLabel(stanza.id, e.target.value)}
                           className="min-w-0 flex-1 bg-transparent text-[11px] font-semibold text-[#F8FAFC] focus:outline-none"
                         />
                         <select
-                          aria-label="Singer role"
-                          value={role}
+                          aria-label="Apply singer role to entire stanza"
+                          title="Sets every line in this stanza at once. Use the M / F / T buttons on each line below for individual lines."
+                          value={hasMixedLines ? "mixed" : role}
                           onChange={(e) => {
-                            const r = e.target.value as SingerRole;
-                            props.onUpdateStanzaStyle(stanza.id, {
-                              singerRole: r,
-                              activeColor: r === "custom" ? stanza.activeColor || props.style.activeColor : undefined,
-                              fontFamily: r === "custom" ? stanza.fontFamily || props.style.fontFamily : undefined,
-                            });
+                            const val = e.target.value;
+                            if (val === "mixed") return;
+                            const r = val as SingerRole;
+                            props.onUpdateStanzaStyle(
+                              stanza.id,
+                              {
+                                singerRole: r,
+                                activeColor: r === "custom" ? stanza.activeColor || props.style.activeColor : undefined,
+                                fontFamily: r === "custom" ? stanza.fontFamily || props.style.fontFamily : undefined,
+                              },
+                              true
+                            );
                           }}
-                          className="h-5 px-1 rounded bg-[#191C25] border border-[#303442] text-[9px] text-[#F8FAFC]"
+                          className="h-5 px-1 rounded bg-[#191C25] border border-[#303442] text-[9px] text-[#F8FAFC] cursor-pointer"
                         >
-                          <option value="male">Male</option>
-                          <option value="female">Female</option>
-                          <option value="duet">Together</option>
-                          <option value="custom">Custom</option>
+                          {hasMixedLines && <option value="mixed">Mixed</option>}
+                          <option value="male">All: Male</option>
+                          <option value="female">All: Female</option>
+                          <option value="duet">All: Together</option>
+                          <option value="custom">All: Custom</option>
                         </select>
-                        {role === "custom" && (
+                        {!hasMixedLines && role === "custom" && (
                           <input
                             type="color"
                             aria-label="Custom stanza color"
                             value={stanza.activeColor || props.style.activeColor}
                             onChange={(e) =>
-                              props.onUpdateStanzaStyle(stanza.id, { activeColor: e.target.value })
+                              props.onUpdateStanzaStyle(stanza.id, { activeColor: e.target.value }, true)
                             }
-                            className="w-5 h-5 rounded cursor-pointer border-0 bg-transparent p-0"
+                            className="w-5 h-5 rounded cursor-pointer border-0 bg-transparent p-0 shrink-0"
                           />
+                        )}
+                        {props.onDeleteStanza && (
+                          <button
+                            type="button"
+                            title="Delete stanza"
+                            onClick={() => props.onDeleteStanza?.(stanza.id)}
+                            className="w-5 h-5 rounded hover:bg-[#FB7185]/15 text-[#A1A1AA] hover:text-[#FB7185] flex items-center justify-center shrink-0 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
                         )}
                       </div>
 
                       {stanza.lines.map((line) => {
                         const selected = props.selectedLineId === line.id;
+                        const resolvedLine = resolveLineStyle(stanza, line, props.style);
+                        const effectiveRole: SingerRole = line.singerRole ?? role;
+                        const hasLineOverride = Boolean(
+                          line.singerRole || line.activeColor || line.inactiveColor || line.fontFamily
+                        );
                         return (
                           <div
                             key={line.id}
@@ -799,10 +1140,11 @@ export function LeftContentPanel(props: LeftContentPanelProps) {
                               props.onSelectLine(line.id);
                               props.onSelectElement("lyrics");
                             }}
-                            className={`p-1.5 rounded border space-y-1 cursor-pointer ${
+                            style={{ borderLeftColor: resolvedLine.activeColor, borderLeftWidth: 3 }}
+                            className={`p-1.5 rounded border space-y-1.5 cursor-pointer ${
                               selected
                                 ? "bg-[#292D3B] border-[#8B5CF6]"
-                                : "bg-[#191C25]/80 border-[#303442]/70 hover:border-[#4B5164]"
+                                : "bg-[#191C25]/85 border-[#303442]/70 hover:border-[#4B5164]"
                             }`}
                           >
                             <div className="flex items-center justify-between text-[9px] font-mono text-[#A1A1AA]">
@@ -876,6 +1218,93 @@ export function LeftContentPanel(props: LeftContentPanelProps) {
                               onChange={(e) => props.onUpdateLineText(line.id, e.target.value)}
                               className="w-full bg-transparent text-[11px] text-[#F8FAFC] focus:outline-none"
                             />
+                            {props.onUpdateLineStyle && (
+                              <div
+                                className="flex items-center justify-between gap-1 pt-1 border-t border-[#303442]/50"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <div className="flex items-center gap-1 flex-wrap">
+                                  {(
+                                    [
+                                      { id: "male" as const, label: "Male", color: maleColor },
+                                      { id: "female" as const, label: "Female", color: femaleColor },
+                                      { id: "duet" as const, label: "Together", color: duetColor },
+                                    ] as const
+                                  ).map((opt) => {
+                                    const isActive =
+                                      effectiveRole === opt.id &&
+                                      !line.activeColor;
+                                    return (
+                                      <button
+                                        key={opt.id}
+                                        type="button"
+                                        title={`Set only this line to ${opt.label}`}
+                                        onClick={() =>
+                                          props.onUpdateLineStyle?.(line.id, {
+                                            singerRole: opt.id,
+                                            activeColor: undefined,
+                                            inactiveColor: undefined,
+                                            fontFamily: undefined,
+                                          })
+                                        }
+                                        style={
+                                          isActive
+                                            ? {
+                                                borderColor: opt.color,
+                                                backgroundColor: `${opt.color}24`,
+                                                color: "#F8FAFC",
+                                              }
+                                            : undefined
+                                        }
+                                        className={`h-5 px-1.5 rounded border text-[9px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                                          isActive
+                                            ? ""
+                                            : "bg-[#222632] border-[#303442] text-[#A1A1AA] hover:text-[#F8FAFC]"
+                                        }`}
+                                      >
+                                        <span
+                                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                                          style={{ backgroundColor: opt.color }}
+                                        />
+                                        {opt.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <input
+                                    type="color"
+                                    title="Pick a custom color for only this line"
+                                    aria-label="Custom line color"
+                                    value={resolvedLine.activeColor}
+                                    onChange={(e) =>
+                                      props.onUpdateLineStyle?.(line.id, {
+                                        singerRole: "custom",
+                                        activeColor: e.target.value,
+                                      })
+                                    }
+                                    className="w-4 h-4 rounded cursor-pointer border-0 bg-transparent p-0"
+                                  />
+                                  {hasLineOverride && (
+                                    <button
+                                      type="button"
+                                      title="Reset line to stanza default"
+                                      onClick={() =>
+                                        props.onUpdateLineStyle?.(line.id, {
+                                          singerRole: undefined,
+                                          activeColor: undefined,
+                                          inactiveColor: undefined,
+                                          fontFamily: undefined,
+                                        })
+                                      }
+                                      className="w-4 h-4 rounded text-[#A1A1AA] hover:text-[#F8FAFC] flex items-center justify-center cursor-pointer"
+                                    >
+                                      <RotateCcw className="w-2.5 h-2.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            )}
                           </div>
                         );
                       })}
@@ -1422,9 +1851,8 @@ export function LeftContentPanel(props: LeftContentPanelProps) {
             {[
               { label: "Auto-fit lyrics in safe area", key: "autoFitSafeZone" as const },
               { label: "Show safe-area guides (preview)", key: "showSafeZoneGuides" as const },
-              { label: "Show 4-to-1 countdown", key: "showCountdown" as const },
+              { label: "Show 5-to-1 countdown", key: "showCountdown" as const },
               { label: "Show interlude screen", key: "showInterlude" as const },
-              { label: "Show singer role tags", key: "showSingerTag" as const },
               { label: "Show song title header", key: "showSongHeader" as const },
             ].map((item) => (
               <label

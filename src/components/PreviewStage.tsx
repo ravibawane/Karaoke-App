@@ -1,19 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Crosshair,
+  FastForward,
   Loader2,
   Maximize2,
+  Minimize2,
   Pause,
   Play,
+  Rewind,
   Shield,
   SkipBack,
-  SkipForward,
   Upload,
   ZoomIn,
   ZoomOut,
   Music,
 } from "lucide-react";
-import { renderKaraokeFrame, type RenderedElementBounds } from "../lib/canvasRenderer";
+import {
+  getActiveSongSection,
+  renderKaraokeFrame,
+  type RenderedElementBounds,
+} from "../lib/canvasRenderer";
 import { formatMs } from "../lib/timeFormat";
 import {
   getExportDimensions,
@@ -33,6 +39,7 @@ interface PreviewStageProps {
   isPlaying: boolean;
   currentTimeMs: number;
   durationMs: number;
+  waveformPeaks?: Float32Array | null;
   stanzas: LyricStanza[];
   style: LyricStyle;
   onStyleChange: (patch: Partial<LyricStyle>) => void;
@@ -68,6 +75,8 @@ interface PreviewStageProps {
   onTapStamp: () => void;
   tapNextLineText: string | null;
   stageContainerRef: React.RefObject<HTMLDivElement | null>;
+  isFullscreen: boolean;
+  onToggleFullscreen: () => void;
 }
 
 export function PreviewStage({
@@ -76,6 +85,7 @@ export function PreviewStage({
   isPlaying,
   currentTimeMs,
   durationMs,
+  waveformPeaks,
   stanzas,
   style,
   onStyleChange,
@@ -106,15 +116,124 @@ export function PreviewStage({
   onTapStamp,
   tapNextLineText,
   stageContainerRef,
+  isFullscreen,
+  onToggleFullscreen,
 }: PreviewStageProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastBoundsRef = useRef<RenderedElementBounds>({ overlays: {} });
   const meterLRef = useRef<HTMLDivElement | null>(null);
   const meterRRef = useRef<HTMLDivElement | null>(null);
+  const waveWrapRef = useRef<HTMLDivElement | null>(null);
+  const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const isScrubbingWaveRef = useRef(false);
 
   const [zoom, setZoom] = useState(1);
   const [snapX, setSnapX] = useState(false);
   const [snapY, setSnapY] = useState(false);
+  const [waveWidth, setWaveWidth] = useState(640);
+
+  const sectionInfo = useMemo(
+    () => getActiveSongSection(stanzas, currentTimeMs, durationMs, style, branding),
+    [stanzas, currentTimeMs, durationMs, style, branding]
+  );
+
+  // Measure waveform container responsively
+  useEffect(() => {
+    const el = waveWrapRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width;
+      if (w && w > 80) setWaveWidth(Math.round(w));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Draw real audio waveform showing ups and downs + played progress + section bands
+  useEffect(() => {
+    const c = waveCanvasRef.current;
+    if (!c) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const height = 42;
+    c.width = Math.max(100, Math.round(waveWidth * dpr));
+    c.height = Math.round(height * dpr);
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, waveWidth, height);
+
+    ctx.fillStyle = "#10131B";
+    ctx.fillRect(0, 0, waveWidth, height);
+
+    const safeDur = Math.max(1, durationMs || 1);
+    const playX = hasAudio ? Math.max(0, Math.min(waveWidth, (currentTimeMs / safeDur) * waveWidth)) : 0;
+
+    // Draw subtle stanza / interlude colored bands along the bottom
+    if (durationMs > 0 && sectionInfo.sections.length > 0) {
+      for (const sec of sectionInfo.sections) {
+        const sx = (sec.startMs / safeDur) * waveWidth;
+        const ex = (sec.endMs / safeDur) * waveWidth;
+        const sw = Math.max(2, ex - sx);
+        const isCurrent =
+          currentTimeMs >= sec.startMs && currentTimeMs <= sec.endMs;
+        ctx.fillStyle = sec.accentColor;
+        ctx.globalAlpha = isCurrent ? 0.16 : 0.05;
+        ctx.fillRect(sx, 0, sw, height - 3);
+        ctx.globalAlpha = isCurrent ? 0.95 : 0.45;
+        ctx.fillRect(sx, height - 3, sw, 3);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // Center axis hairline
+    const midY = (height - 3) / 2;
+    ctx.fillStyle = "#222632";
+    ctx.fillRect(0, midY, waveWidth, 1);
+
+    // Real waveform bars showing dynamic ups & downs
+    const barGap = 2.5;
+    const barW = 1.6;
+    const count = Math.max(20, Math.floor(waveWidth / barGap));
+    if (waveformPeaks && waveformPeaks.length > 0) {
+      const n = waveformPeaks.length;
+      for (let i = 0; i < count; i++) {
+        const startIdx = Math.floor((i / count) * n);
+        const endIdx = Math.max(startIdx + 1, Math.floor(((i + 1) / count) * n));
+        let peak = 0;
+        for (let j = startIdx; j < endIdx && j < n; j++) {
+          if (waveformPeaks[j] > peak) peak = waveformPeaks[j];
+        }
+        // Subtle contrast curve keeps quiet vs loud sections unmistakable
+        const amp = Math.pow(peak, 0.85);
+        const barH = Math.max(1.5, amp * (midY - 3) * 1.9);
+        const x = i * barGap;
+        const isPlayed = x <= playX;
+        ctx.fillStyle = isPlayed ? "#34D399" : "#475569";
+        ctx.globalAlpha = isPlayed ? 0.95 : 0.55;
+        ctx.fillRect(x, midY - barH / 2, barW, barH);
+      }
+      ctx.globalAlpha = 1;
+    } else if (hasAudio) {
+      ctx.fillStyle = "#34D399";
+      ctx.globalAlpha = 0.7;
+      ctx.fillRect(0, midY - 1, playX, 2);
+      ctx.globalAlpha = 1;
+    }
+
+    // Playhead indicator
+    if (hasAudio) {
+      ctx.fillStyle = "#FB7185";
+      ctx.fillRect(Math.max(0, Math.min(waveWidth - 1.5, playX - 0.75)), 0, 1.5, height);
+    }
+  }, [waveformPeaks, waveWidth, currentTimeMs, durationMs, hasAudio, sectionInfo.sections]);
+
+  const seekFromWavePointer = (clientX: number) => {
+    const el = waveWrapRef.current;
+    if (!el || !hasAudio || durationMs <= 0) return;
+    const rect = el.getBoundingClientRect();
+    const pct = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    onSeekMs(pct * durationMs);
+  };
 
   const dragRef = useRef<{
     target: "lyrics" | "overlay";
@@ -320,7 +439,11 @@ export function PreviewStage({
   return (
     <section
       ref={stageContainerRef}
-      className="flex-1 min-h-0 flex flex-col bg-[#0D0F15] overflow-hidden select-none"
+      className={
+        isFullscreen
+          ? "fixed inset-0 z-50 flex flex-col bg-[#0D0F15] overflow-hidden select-none"
+          : "flex-1 min-h-0 flex flex-col bg-[#0D0F15] overflow-hidden select-none"
+      }
     >
       {/* Top Preview Mini-Controls */}
       <div className="h-8 shrink-0 px-3 border-b border-[#303442]/70 bg-[#141720] flex items-center justify-between text-[10px]">
@@ -375,11 +498,16 @@ export function PreviewStage({
           </div>
           <button
             type="button"
-            title="Full-screen preview"
-            onClick={() => stageContainerRef.current?.requestFullscreen?.().catch(() => {})}
-            className="w-6 h-6 rounded hover:bg-[#222632] text-[#A1A1AA] hover:text-[#F8FAFC] flex items-center justify-center cursor-pointer"
+            title={isFullscreen ? "Exit full-screen preview (Esc / F)" : "Full-screen preview (F)"}
+            onClick={onToggleFullscreen}
+            className={`h-6 px-2 rounded flex items-center gap-1 cursor-pointer transition-colors ${
+              isFullscreen
+                ? "bg-[#8B5CF6]/20 text-[#A78BFA] border border-[#8B5CF6]/40"
+                : "text-[#A1A1AA] hover:text-[#F8FAFC] hover:bg-[#222632] border border-transparent"
+            }`}
           >
-            <Maximize2 className="w-3 h-3" />
+            {isFullscreen ? <Minimize2 className="w-3 h-3" /> : <Maximize2 className="w-3 h-3" />}
+            <span>{isFullscreen ? "Exit" : "Full Screen"}</span>
           </button>
         </div>
       </div>
@@ -389,7 +517,7 @@ export function PreviewStage({
         <div
           className="relative flex items-center justify-center transition-transform duration-150"
           style={{
-            transform: `scale(${zoom})`,
+            transform: `scale(${isFullscreen ? 1 : zoom})`,
             maxWidth: "100%",
             maxHeight: "100%",
             aspectRatio: `${dims.width} / ${dims.height}`,
@@ -459,23 +587,109 @@ export function PreviewStage({
         </div>
       )}
 
+      {/* Section Progress & Interactive Audio Waveform */}
+      {hasAudio && (
+        <div className="shrink-0 bg-[#141720] border-t border-[#303442] px-3 pt-1.5 pb-1.5 space-y-1">
+          <div className="flex items-center justify-between gap-2 text-[10px]">
+            <div className="flex items-center gap-2 min-w-0">
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{ backgroundColor: sectionInfo.accentColor }}
+              />
+              <span className="font-semibold text-[#F8FAFC] truncate">
+                {sectionInfo.kind === "stanza"
+                  ? `${sectionInfo.label} (${sectionInfo.index}/${sectionInfo.total})`
+                  : sectionInfo.label}
+              </span>
+              {sectionInfo.roleLabel && (
+                <span
+                  className="font-medium shrink-0"
+                  style={{ color: sectionInfo.accentColor }}
+                >
+                  {sectionInfo.roleLabel}
+                </span>
+              )}
+              {sectionInfo.kind === "stanza" && sectionInfo.lineTotal > 0 && (
+                <span className="hidden sm:inline text-[#A1A1AA] font-mono shrink-0">
+                  Line {sectionInfo.lineIndex}/{sectionInfo.lineTotal}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0 font-mono text-[9px] text-[#A1A1AA]">
+              <div className="w-20 h-1.5 rounded-full bg-[#222632] overflow-hidden" title="Current section progress">
+                <div
+                  className="h-full transition-[width] duration-100"
+                  style={{
+                    width: `${Math.round(sectionInfo.progress * 100)}%`,
+                    backgroundColor: sectionInfo.accentColor,
+                  }}
+                />
+              </div>
+              <span className="tabular-nums text-[#F8FAFC]">
+                {Math.round(sectionInfo.progress * 100)}%
+              </span>
+              <span className="hidden md:inline text-[#303442]">|</span>
+              <span className="hidden md:inline tabular-nums">
+                Song {Math.round(sectionInfo.overallProgress * 100)}%
+              </span>
+            </div>
+          </div>
+
+          <div
+            ref={waveWrapRef}
+            title="Click or drag along waveform to seek"
+            onPointerDown={(e) => {
+              isScrubbingWaveRef.current = true;
+              (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
+              seekFromWavePointer(e.clientX);
+            }}
+            onPointerMove={(e) => {
+              if (!isScrubbingWaveRef.current) return;
+              seekFromWavePointer(e.clientX);
+            }}
+            onPointerUp={() => {
+              isScrubbingWaveRef.current = false;
+            }}
+            onPointerCancel={() => {
+              isScrubbingWaveRef.current = false;
+            }}
+            className="w-full h-[42px] rounded overflow-hidden border border-[#303442]/80 cursor-pointer relative"
+          >
+            <canvas ref={waveCanvasRef} className="w-full h-full block" />
+          </div>
+        </div>
+      )}
+
       {/* Transport Bar */}
       <div className="h-11 shrink-0 px-3 bg-[#191C25] border-t border-[#303442] flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={!hasAudio}
+            onClick={() => onSeekMs(0)}
+            title="Go to start of song (Home)"
+            aria-label="Go to start of song"
+            className="h-7 px-2 rounded hover:bg-[#222632] text-[#A1A1AA] hover:text-[#F8FAFC] flex items-center gap-1 text-[10px] font-medium disabled:opacity-35 cursor-pointer"
+          >
+            <SkipBack className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Start</span>
+          </button>
           <button
             type="button"
             disabled={!hasAudio}
             onClick={() => onSeekMs(currentTimeMs - 2000)}
             title="Back 2s"
+            aria-label="Back 2 seconds"
             className="w-7 h-7 rounded hover:bg-[#222632] text-[#A1A1AA] hover:text-[#F8FAFC] flex items-center justify-center disabled:opacity-35 cursor-pointer"
           >
-            <SkipBack className="w-3.5 h-3.5" />
+            <Rewind className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"
             disabled={!hasAudio}
             onClick={onTogglePlay}
             title="Play / Pause (Space)"
+            aria-label={isPlaying ? "Pause" : "Play"}
             className="w-8 h-8 rounded-full bg-[#8B5CF6] hover:bg-[#7C3AED] text-white flex items-center justify-center disabled:opacity-40 cursor-pointer transition-colors"
           >
             {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
@@ -485,9 +699,10 @@ export function PreviewStage({
             disabled={!hasAudio}
             onClick={() => onSeekMs(currentTimeMs + 2000)}
             title="Forward 2s"
+            aria-label="Forward 2 seconds"
             className="w-7 h-7 rounded hover:bg-[#222632] text-[#A1A1AA] hover:text-[#F8FAFC] flex items-center justify-center disabled:opacity-35 cursor-pointer"
           >
-            <SkipForward className="w-3.5 h-3.5" />
+            <FastForward className="w-3.5 h-3.5" />
           </button>
 
           <div className="ml-1 font-mono text-xs tabular-nums flex items-center gap-1">

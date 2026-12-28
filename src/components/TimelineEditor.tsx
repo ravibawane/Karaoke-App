@@ -8,7 +8,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { resolveStanzaStyle } from "../lib/canvasRenderer";
+import { resolveLineStyle } from "../lib/canvasRenderer";
 import { formatMs, formatRulerMs } from "../lib/timeFormat";
 import type {
   BrandingSettings,
@@ -92,8 +92,8 @@ export function TimelineEditor({
       color: string;
     }> = [];
     for (const s of stanzas) {
-      const resolved = resolveStanzaStyle(s, style);
       for (const l of s.lines) {
+        const resolved = resolveLineStyle(s, l, style);
         out.push({
           id: l.id,
           text: l.text,

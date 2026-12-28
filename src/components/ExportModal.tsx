@@ -73,11 +73,16 @@ export function ExportModal({
   const supportedFormats = useMemo(() => getSupportedExportFormats(), []);
   const dims = useMemo(() => getExportDimensions(exportSettings), [exportSettings]);
 
+  const effectiveMbps = useMemo(
+    () => Math.max(4, Math.min(24, exportSettings.qualityMbps || 12)),
+    [exportSettings.qualityMbps]
+  );
+
   const estimatedMb = useMemo(() => {
     const durSec = Math.max(1, durationMs / 1000);
-    const totalMbps = exportSettings.qualityMbps + exportSettings.audioKbps / 1000;
+    const totalMbps = effectiveMbps + exportSettings.audioKbps / 1000;
     return ((totalMbps * durSec) / 8).toFixed(1);
-  }, [durationMs, exportSettings.qualityMbps, exportSettings.audioKbps]);
+  }, [durationMs, effectiveMbps, exportSettings.audioKbps]);
 
   if (!open) return null;
 
@@ -259,15 +264,15 @@ export function ExportModal({
             </div>
             <div>
               <label className="block text-[11px] text-[#A1A1AA] mb-1">
-                Video Bitrate <span className="font-mono text-[#F8FAFC]">{exportSettings.qualityMbps}M</span>
+                Video Bitrate <span className="font-mono text-[#F8FAFC]">{effectiveMbps}M</span>
               </label>
               <input
                 type="range"
-                min={6}
-                max={45}
+                min={4}
+                max={24}
                 step={2}
                 disabled={isExporting}
-                value={exportSettings.qualityMbps}
+                value={effectiveMbps}
                 onChange={(e) =>
                   onExportSettingsChange({ qualityMbps: Number(e.target.value) })
                 }
@@ -276,16 +281,21 @@ export function ExportModal({
             </div>
           </div>
 
-          <div className="text-[11px] text-[#A1A1AA] bg-[#222632] border border-[#303442] rounded-md px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-            <span>
-              Browser codecs available:{" "}
-              <strong className="text-[#F8FAFC] font-medium">
-                {supportedFormats.map((f) => f.label).join(", ")}
-              </strong>
-            </span>
-            <span className="font-mono text-[10px]">
-              Duration: {formatRulerMs(durationMs)} (real-time encode)
-            </span>
+          <div className="text-[11px] text-[#A1A1AA] bg-[#222632] border border-[#303442] rounded-md px-3 py-2 space-y-1">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Export engine:{" "}
+                <strong className="text-[#F8FAFC] font-medium">
+                  {supportedFormats.map((f) => f.label).join(" · ")}
+                </strong>
+              </span>
+              <span className="font-mono text-[10px]">
+                Duration: {formatRulerMs(durationMs)} (constant frame rate)
+              </span>
+            </div>
+            <p className="text-[10px] text-[#A1A1AA]/90">
+              Renders every frame offline with 1-second keyframes and fast-start MP4 indexing so videos play smoothly without freezing.
+            </p>
           </div>
 
           {/* Export Status Feedback */}
@@ -305,7 +315,7 @@ export function ExportModal({
                 />
               </div>
               <p className="text-[10px] text-[#A1A1AA]">
-                Keep this tab visible while recording canvas frames in real time.
+                Keep this tab open until finalization completes. Every frame is rendered at exact timing.
               </p>
             </div>
           )}

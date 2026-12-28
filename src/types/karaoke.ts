@@ -28,6 +28,40 @@ export type SeparationMode =
   | "acoustic_pocket"
   | "original";
 
+export type StemId = "leadVocals" | "backingVocals" | "bass" | "drums" | "other";
+
+export interface StemChannelSettings {
+  volume: number; // 0..1.5
+  muted: boolean;
+  solo: boolean;
+  pan: number; // -1 (L) .. +1 (R)
+  deReverb?: boolean;
+}
+
+export interface FiveStemMixerState {
+  vocalsGroupExpanded: boolean;
+  vocalsGroupMuted: boolean;
+  vocalsGroupSolo: boolean;
+  vocalsGroupVolume: number; // 0..1.5
+  hiFi: boolean;
+  stems: Record<StemId, StemChannelSettings>;
+}
+
+export const DEFAULT_FIVE_STEM_MIXER: FiveStemMixerState = {
+  vocalsGroupExpanded: true,
+  vocalsGroupMuted: false,
+  vocalsGroupSolo: false,
+  vocalsGroupVolume: 1,
+  hiFi: false,
+  stems: {
+    leadVocals: { volume: 0.0, muted: false, solo: false, pan: 0, deReverb: true },
+    backingVocals: { volume: 0.4, muted: false, solo: false, pan: 0, deReverb: false },
+    bass: { volume: 1.0, muted: false, solo: false, pan: 0 },
+    drums: { volume: 1.0, muted: false, solo: false, pan: 0 },
+    other: { volume: 1.0, muted: false, solo: false, pan: 0 },
+  },
+};
+
 export type HighlightMode =
   | "sweep"
   | "word"
@@ -88,6 +122,11 @@ export interface LyricLine {
   timingPrecision?: "word" | "line";
   /** Tracks whether timestamp is unsynced, AI-generated, manually corrected, or needs review */
   syncStatus?: SyncStatus;
+  /** Optional per-line singer override (inherits parent stanza when unset) */
+  singerRole?: SingerRole;
+  activeColor?: string;
+  inactiveColor?: string;
+  fontFamily?: string;
 }
 
 export interface LyricStanza {
@@ -305,6 +344,17 @@ export interface SavedTemplate {
   stylePatch: Partial<LyricStyle>;
 }
 
+export interface SavedLyricsRecord {
+  id: string;
+  title: string;
+  artist: string;
+  rawLyrics: string;
+  stanzas?: LyricStanza[];
+  hasTimestamps: boolean;
+  lineCount: number;
+  updatedAt: number;
+}
+
 export interface ProjectRecord {
   id: string;
   name: string;
@@ -482,14 +532,14 @@ export const DEFAULT_STYLE: LyricStyle = {
 
   highlightMode: "sweep",
   transitionMode: "slide",
-  animationDurationMs: 520,
+  animationDurationMs: 1200,
   animationEasing: "smooth",
   showCountdown: true,
-  countdownSeconds: 4,
+  countdownSeconds: 5,
   showInterlude: true,
   interludeThresholdSec: 3.5,
   interludeLabel: "Instrumental Interlude",
-  showSingerTag: true,
+  showSingerTag: false,
   autoFitSafeZone: true,
   showSafeZoneGuides: true,
   showAlignmentGuides: true,
@@ -566,9 +616,9 @@ export const DEFAULT_EXPORT: ExportSettings = {
   resolution: "1080p",
   customWidth: 1920,
   customHeight: 1080,
-  fps: 60,
-  qualityMbps: 16,
-  audioKbps: 256,
+  fps: 30,
+  qualityMbps: 12,
+  audioKbps: 192,
   preferredFormat: "auto",
 };
 
@@ -592,7 +642,7 @@ export const RESOLUTION_DIMENSIONS: Record<
     width: 1280,
     height: 720,
     aspect: "16:9",
-    recommendedMbps: 10,
+    recommendedMbps: 8,
     description: "Fast draft landscape export",
   },
   "1080p": {
@@ -602,7 +652,7 @@ export const RESOLUTION_DIMENSIONS: Record<
     width: 1920,
     height: 1080,
     aspect: "16:9",
-    recommendedMbps: 16,
+    recommendedMbps: 12,
     description: "Full HD widescreen lyric video",
   },
   "1440p": {
@@ -612,7 +662,7 @@ export const RESOLUTION_DIMENSIONS: Record<
     width: 2560,
     height: 1440,
     aspect: "16:9",
-    recommendedMbps: 24,
+    recommendedMbps: 18,
     description: "High-clarity YouTube VP9 tier",
   },
   "4k": {
@@ -622,7 +672,7 @@ export const RESOLUTION_DIMENSIONS: Record<
     width: 3840,
     height: 2160,
     aspect: "16:9",
-    recommendedMbps: 36,
+    recommendedMbps: 24,
     description: "Ultra-crisp broadcast export",
   },
   shorts: {
@@ -632,7 +682,7 @@ export const RESOLUTION_DIMENSIONS: Record<
     width: 1080,
     height: 1920,
     aspect: "9:16",
-    recommendedMbps: 14,
+    recommendedMbps: 12,
     description: "Vertical 9:16 with safe-zone auto-fit",
   },
   instagram_post: {
@@ -642,7 +692,7 @@ export const RESOLUTION_DIMENSIONS: Record<
     width: 1080,
     height: 1080,
     aspect: "1:1",
-    recommendedMbps: 12,
+    recommendedMbps: 10,
     description: "Square 1:1 feed video with safe margins",
   },
   instagram_portrait: {
@@ -652,7 +702,7 @@ export const RESOLUTION_DIMENSIONS: Record<
     width: 1080,
     height: 1350,
     aspect: "4:5",
-    recommendedMbps: 12,
+    recommendedMbps: 10,
     description: "Tall portrait feed composition",
   },
   custom: {
@@ -662,7 +712,7 @@ export const RESOLUTION_DIMENSIONS: Record<
     width: 1920,
     height: 1080,
     aspect: "custom",
-    recommendedMbps: 16,
+    recommendedMbps: 12,
     description: "User-defined pixel dimensions",
   },
 };
@@ -674,8 +724,10 @@ export function getExportDimensions(settings: ExportSettings): {
   tag: string;
 } {
   if (settings.resolution === "custom") {
-    const w = Math.max(480, Math.min(3840, Math.round(settings.customWidth || 1920)));
-    const h = Math.max(480, Math.min(3840, Math.round(settings.customHeight || 1080)));
+    const rawW = Math.max(480, Math.min(3840, Math.round(settings.customWidth || 1920)));
+    const rawH = Math.max(480, Math.min(3840, Math.round(settings.customHeight || 1080)));
+    const w = Math.max(480, Math.floor(rawW / 2) * 2);
+    const h = Math.max(480, Math.floor(rawH / 2) * 2);
     return { width: w, height: h, aspect: "custom", tag: `${w}×${h}` };
   }
   const meta = RESOLUTION_DIMENSIONS[settings.resolution];

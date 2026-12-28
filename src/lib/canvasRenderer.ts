@@ -68,6 +68,7 @@ export interface ResolvedStanzaStyle {
   inactiveColor: string;
   fontFamily: string;
   roleLabel: string | null;
+  hasExplicitRole: boolean;
 }
 
 export function resolveStanzaStyle(
@@ -86,6 +87,40 @@ export function resolveStanzaStyle(
       stanza.inactiveColor || preset?.inactiveColor || style.inactiveColor,
     fontFamily: stanza.fontFamily || preset?.fontFamily || style.fontFamily,
     roleLabel: preset?.label ?? (role === "custom" ? "Custom" : null),
+    hasExplicitRole: Boolean(
+      stanza.activeColor || role === "male" || role === "female" || role === "custom"
+    ),
+  };
+}
+
+export function resolveLineStyle(
+  stanza: LyricStanza,
+  line: LyricLine,
+  style: LyricStyle
+): ResolvedStanzaStyle {
+  const base = resolveStanzaStyle(stanza, style);
+  if (!line.singerRole && !line.activeColor && !line.inactiveColor && !line.fontFamily) {
+    return base;
+  }
+  const role = line.singerRole;
+  const preset =
+    role === "male" || role === "female" || role === "duet"
+      ? style.singerPresets[role]
+      : null;
+
+  return {
+    activeColor: line.activeColor || preset?.activeColor || base.activeColor,
+    inactiveColor: line.inactiveColor || preset?.inactiveColor || base.inactiveColor,
+    fontFamily: line.fontFamily || preset?.fontFamily || base.fontFamily,
+    roleLabel: preset?.label ?? (role === "custom" ? "Custom" : base.roleLabel),
+    hasExplicitRole: Boolean(
+      line.activeColor ||
+        role === "male" ||
+        role === "female" ||
+        role === "duet" ||
+        role === "custom" ||
+        base.hasExplicitRole
+    ),
   };
 }
 
@@ -359,6 +394,225 @@ function findActiveStanzaIndex(stanzas: LyricStanza[], timeMs: number): number {
   return stanzas.length - 1;
 }
 
+let cachedBlurCanvas: HTMLCanvasElement | null = null;
+let cachedBlurKey = "";
+
+function getBlurredImageCanvas(
+  source: HTMLImageElement,
+  srcW: number,
+  srcH: number,
+  blurPx: number
+): HTMLCanvasElement | null {
+  if (typeof document === "undefined") return null;
+  const bucket = Math.round(blurPx * 2) / 2;
+  const key = `${source.currentSrc || source.src}|${srcW}x${srcH}|${bucket}`;
+  if (cachedBlurCanvas && cachedBlurKey === key) return cachedBlurCanvas;
+
+  const targetW = Math.min(720, Math.max(160, Math.round(srcW * 0.5)));
+  const targetH = Math.max(90, Math.round((targetW / Math.max(1, srcW)) * srcH));
+  const c = cachedBlurCanvas || document.createElement("canvas");
+  c.width = targetW;
+  c.height = targetH;
+  const gctx = c.getContext("2d");
+  if (!gctx) return null;
+  gctx.clearRect(0, 0, targetW, targetH);
+  const scaledBlur = Math.max(0.5, bucket * (targetW / Math.max(1, srcW)) * 1.4);
+  try {
+    gctx.filter = `blur(${scaledBlur.toFixed(1)}px)`;
+    gctx.drawImage(source, -scaledBlur * 2, -scaledBlur * 2, targetW + scaledBlur * 4, targetH + scaledBlur * 4);
+    gctx.filter = "none";
+  } catch {
+    try {
+      gctx.filter = "none";
+      gctx.drawImage(source, 0, 0, targetW, targetH);
+    } catch {
+      return null;
+    }
+  }
+  cachedBlurCanvas = c;
+  cachedBlurKey = key;
+  return c;
+}
+
+export interface ActiveSongSectionInfo {
+  kind: "intro" | "stanza" | "interlude" | "outro" | "idle";
+  label: string;
+  roleLabel: string | null;
+  accentColor: string;
+  index: number;
+  total: number;
+  progress: number; // 0..1 within current section
+  overallProgress: number; // 0..1 across song
+  lineIndex: number;
+  lineTotal: number;
+  sections: Array<{
+    id: string;
+    label: string;
+    startMs: number;
+    endMs: number;
+    accentColor: string;
+    kind: "stanza" | "interlude";
+  }>;
+}
+
+export function getActiveSongSection(
+  stanzas: LyricStanza[],
+  timeMs: number,
+  durationMs: number,
+  style: LyricStyle,
+  branding?: BrandingSettings
+): ActiveSongSectionInfo {
+  const safeDur = Math.max(1, durationMs || 1);
+  const overallProgress = Math.max(0, Math.min(1, timeMs / safeDur));
+  const minGapMs = Math.max(2000, (style.interludeThresholdSec || 3.5) * 1000);
+
+  const sections: ActiveSongSectionInfo["sections"] = [];
+  for (let i = 0; i < stanzas.length; i++) {
+    const s = stanzas[i];
+    const t = getStanzaTiming(s);
+    if (s.lines.length === 0) continue;
+    const resolved = resolveStanzaStyle(s, style);
+    sections.push({
+      id: s.id,
+      label: s.label || `Stanza ${i + 1}`,
+      startMs: t.startMs,
+      endMs: t.endMs,
+      accentColor: resolved.activeColor,
+      kind: "stanza",
+    });
+    if (style.showInterlude && i < stanzas.length - 1) {
+      const nextT = getStanzaTiming(stanzas[i + 1]);
+      if (nextT.startMs - t.endMs >= minGapMs) {
+        sections.push({
+          id: `interlude_${i}`,
+          label: style.interludeLabel || "Interlude",
+          startMs: t.endMs,
+          endMs: nextT.startMs,
+          accentColor: "#34D399",
+          kind: "interlude",
+        });
+      }
+    }
+  }
+
+  if (branding?.introEnabled && timeMs < Math.max(1000, branding.introDurationSec * 1000)) {
+    const introDur = Math.max(1000, branding.introDurationSec * 1000);
+    return {
+      kind: "intro",
+      label: "Intro",
+      roleLabel: null,
+      accentColor: branding.brandColor || style.activeColor,
+      index: 0,
+      total: stanzas.length,
+      progress: Math.max(0, Math.min(1, timeMs / introDur)),
+      overallProgress,
+      lineIndex: 0,
+      lineTotal: 0,
+      sections,
+    };
+  }
+
+  if (
+    branding?.outroEnabled &&
+    durationMs > 0 &&
+    timeMs >= durationMs - Math.max(1000, branding.outroDurationSec * 1000)
+  ) {
+    const outroDur = Math.max(1000, branding.outroDurationSec * 1000);
+    return {
+      kind: "outro",
+      label: "Outro",
+      roleLabel: null,
+      accentColor: branding.brandColor || style.activeColor,
+      index: stanzas.length,
+      total: stanzas.length,
+      progress: Math.max(0, Math.min(1, (timeMs - (durationMs - outroDur)) / outroDur)),
+      overallProgress,
+      lineIndex: 0,
+      lineTotal: 0,
+      sections,
+    };
+  }
+
+  if (stanzas.length === 0) {
+    return {
+      kind: "idle",
+      label: "No sections yet",
+      roleLabel: null,
+      accentColor: style.activeColor,
+      index: 0,
+      total: 0,
+      progress: overallProgress,
+      overallProgress,
+      lineIndex: 0,
+      lineTotal: 0,
+      sections,
+    };
+  }
+
+  // Check active interlude (ends in time for full 5-to-1 countdown)
+  if (style.showInterlude) {
+    const countdownMs = Math.max(5, Math.round(style.countdownSeconds || 5)) * 1000;
+    for (let i = 0; i < stanzas.length - 1; i++) {
+      const endA = getStanzaTiming(stanzas[i]).endMs;
+      const startB = getStanzaTiming(stanzas[i + 1]).startMs;
+      if (
+        startB - endA >= Math.max(minGapMs, countdownMs + 1200) &&
+        timeMs > endA + 300 &&
+        timeMs < startB - countdownMs
+      ) {
+        return {
+          kind: "interlude",
+          label: style.interludeLabel || "Interlude",
+          roleLabel: null,
+          accentColor: "#34D399",
+          index: i + 1,
+          total: stanzas.length,
+          progress: Math.max(0, Math.min(1, (timeMs - endA) / Math.max(1, startB - endA))),
+          overallProgress,
+          lineIndex: 0,
+          lineTotal: 0,
+          sections,
+        };
+      }
+    }
+  }
+
+  const idx = Math.max(0, findActiveStanzaIndex(stanzas, timeMs));
+  const stanza = stanzas[idx];
+  const timing = getStanzaTiming(stanza);
+  const stanzaDur = Math.max(1, timing.endMs - timing.startMs);
+  const sectionProg =
+    timeMs < timing.startMs
+      ? 0
+      : timeMs > timing.endMs
+      ? 1
+      : Math.max(0, Math.min(1, (timeMs - timing.startMs) / stanzaDur));
+
+  let activeLineIdx = stanza.lines.findIndex((l) => timeMs >= l.startMs && timeMs <= l.endMs);
+  if (activeLineIdx < 0) {
+    activeLineIdx = stanza.lines.findIndex((l) => timeMs < l.startMs);
+    if (activeLineIdx < 0) activeLineIdx = Math.max(0, stanza.lines.length - 1);
+  }
+  const activeLine = stanza.lines[activeLineIdx];
+  const resolved = activeLine
+    ? resolveLineStyle(stanza, activeLine, style)
+    : resolveStanzaStyle(stanza, style);
+
+  return {
+    kind: "stanza",
+    label: stanza.label || `Stanza ${idx + 1}`,
+    roleLabel: resolved.roleLabel,
+    accentColor: resolved.activeColor,
+    index: idx + 1,
+    total: stanzas.length,
+    progress: sectionProg,
+    overallProgress,
+    lineIndex: activeLineIdx + 1,
+    lineTotal: stanza.lines.length,
+    sections,
+  };
+}
+
 function drawCoverMedia(
   ctx: CanvasRenderingContext2D,
   source: HTMLImageElement | HTMLVideoElement,
@@ -373,9 +627,29 @@ function drawCoverMedia(
   if (srcW <= 0 || srcH <= 0 || opacity <= 0.01) return;
   ctx.save();
   ctx.globalAlpha = Math.max(0, Math.min(1, opacity));
-  if (blurPx > 0.2) {
-    ctx.filter = `blur(${blurPx.toFixed(1)}px)`;
+
+  let drawSource: CanvasImageSource = source;
+  if (blurPx > 0.35) {
+    if (typeof HTMLImageElement !== "undefined" && source instanceof HTMLImageElement) {
+      const cached = getBlurredImageCanvas(source, srcW, srcH, blurPx);
+      if (cached) {
+        drawSource = cached;
+      } else {
+        try {
+          ctx.filter = `blur(${blurPx.toFixed(1)}px)`;
+        } catch {
+          // filter unsupported
+        }
+      }
+    } else {
+      try {
+        ctx.filter = `blur(${blurPx.toFixed(1)}px)`;
+      } catch {
+        // filter unsupported
+      }
+    }
   }
+
   const destRatio = destW / destH;
   const srcRatio = srcW / srcH;
   let drawW = destW;
@@ -389,7 +663,11 @@ function drawCoverMedia(
   }
   const dx = (destW - drawW) / 2;
   const dy = (destH - drawH) / 2;
-  ctx.drawImage(source, dx, dy, drawW, drawH);
+  try {
+    ctx.drawImage(drawSource, dx, dy, drawW, drawH);
+  } catch {
+    // ignore transient image/video decode glitches
+  }
   ctx.restore();
 }
 
@@ -415,7 +693,7 @@ function drawTextWithSpacing(
   }
 }
 
-function drawCountdown4to1(
+function drawCountdown(
   ctx: CanvasRenderingContext2D,
   anchorX: number,
   baseY: number,
@@ -426,7 +704,7 @@ function drawCountdown4to1(
   accentColor: string,
   inactiveColor: string
 ) {
-  const count = Math.max(2, Math.min(4, Math.round(totalCountdownSec)));
+  const count = Math.max(2, Math.min(5, Math.round(totalCountdownSec)));
   const countMs = count * 1000;
   if (msUntilStart <= 0 || msUntilStart > countMs) return;
 
@@ -907,7 +1185,9 @@ export function renderKaraokeFrame(
   // 8. INTERLUDE & LYRICS (hidden during intro/outro cards or muted lyrics track)
   if (!inIntroCard && !inOutroCard && showLyrics) {
     const minGapMs = Math.max(2000, style.interludeThresholdSec * 1000);
-    const countdownWindowMs = Math.max(2000, (style.countdownSeconds || 4) * 1000);
+    const effectiveCountdownSec = Math.max(5, Math.round(style.countdownSeconds || 5));
+    const countdownWindowMs = style.showCountdown ? effectiveCountdownSec * 1000 : 2800;
+    const interludeMinGapMs = Math.max(minGapMs, countdownWindowMs + 1200);
     let activeInterlude: {
       startMs: number;
       endMs: number;
@@ -919,7 +1199,7 @@ export function renderKaraokeFrame(
         const endA = getStanzaTiming(stanzas[i]).endMs;
         const startB = getStanzaTiming(stanzas[i + 1]).startMs;
         const gap = startB - endA;
-        if (gap >= minGapMs && timeMs >= endA + 420 && timeMs < startB - 2800) {
+        if (gap >= interludeMinGapMs && timeMs >= endA + 420 && timeMs < startB - countdownWindowMs) {
           activeInterlude = { startMs: endA + 420, endMs: startB, nextStanza: stanzas[i + 1] };
           break;
         }
@@ -932,7 +1212,11 @@ export function renderKaraokeFrame(
       const progress = Math.max(0, Math.min(1, (timeMs - startMs) / totalGap));
       const remainingSec = Math.max(0, (endMs - timeMs) / 1000);
       const fadeIn = Math.min(1, (timeMs - startMs) / 480);
-      const fadeOut = timeMs > endMs - 3400 ? Math.max(0, (endMs - 2800 - timeMs) / 600) : 1;
+      const fadeOutStart = endMs - countdownWindowMs - 650;
+      const fadeOut =
+        timeMs > fadeOutStart
+          ? Math.max(0, (endMs - countdownWindowMs - timeMs) / 650)
+          : 1;
       const alpha = Math.max(0, Math.min(1, fadeIn * fadeOut));
       const nextResolved = nextStanza ? resolveStanzaStyle(nextStanza, style) : null;
       const interludeAccent = nextResolved?.activeColor || ambientAccent;
@@ -990,488 +1274,592 @@ export function renderKaraokeFrame(
       ctx.fillText(`Next entry in ${remainingSec.toFixed(1)}s`, safe.centerX, barY + 36 * scale);
 
       if (nextStanza && nextStanza.lines[0]) {
-        const nextHint = `${nextResolved?.roleLabel ? `${nextResolved.roleLabel} · ` : ""}${nextStanza.lines[0].text}`;
+        const nextHint = nextStanza.lines[0].text;
         ctx.font = `500 ${Math.round(24 * scale)}px "${nextResolved?.fontFamily || style.fontFamily}", "Inter", sans-serif`;
         ctx.fillStyle = "rgba(248,250,252,0.72)";
         ctx.fillText(nextHint, safe.centerX, barY + 84 * scale, safe.width * 0.92);
       }
       ctx.restore();
-    } else if (stanzas.length > 0 && activeIdx >= 0) {
-      const primaryStanza = stanzas[activeIdx];
-      const secondaryStanza = activeIdx + 1 < stanzas.length ? stanzas[activeIdx + 1] : null;
-      const prevStanza = activeIdx > 0 ? stanzas[activeIdx - 1] : null;
+    } else if (stanzas.length > 0) {
+      // Split stanzas into interlude-bounded continuous scrolling segments.
+      // Within a segment, EVERY line flows continuously upward on one smooth reel.
+      const segments: Array<{
+        stanzas: Array<{ stanza: LyricStanza; stanzaIdx: number }>;
+        startMs: number;
+        endMs: number;
+        gapBeforeMs: number;
+        hasInterludeBefore: boolean;
+      }> = [];
 
-      const primaryStyle = resolveStanzaStyle(primaryStanza, style);
-      const secondaryStyle = secondaryStanza
-        ? resolveStanzaStyle(secondaryStanza, style)
-        : null;
-
-      const pTiming = getStanzaTiming(primaryStanza);
-      const transitionMs = Math.max(180, style.animationDurationMs || 520);
-      const timeSinceStart = timeMs - pTiming.startMs;
-
-      let entryProgress = 1;
-      if (prevStanza) {
-        const prevEnd = getStanzaTiming(prevStanza).endMs;
-        const gap = Math.max(0, pTiming.startMs - prevEnd);
-        const switchAt = prevEnd + Math.min(gap * 0.45, 380);
-        entryProgress = Math.max(0, Math.min(1, (timeMs - switchAt) / transitionMs));
-      } else if (timeSinceStart < 0) {
-        entryProgress = Math.max(
-          0,
-          Math.min(1, (timeMs - Math.max(0, pTiming.startMs - countdownWindowMs - 600)) / 800)
-        );
-      }
-      const easedEntry = applyEasing(entryProgress, style.animationEasing);
-
-      const topReserve = (style.showCountdown ? 92 : 44) * scale;
-      const bottomReserve = vizReservedH + 22 * scale;
-      const maxBlockW = safe.width * 0.94;
-      const availableH = Math.max(220 * scale, safe.height - topReserve - bottomReserve);
-      const stanzaGapPx = Math.min(
-        style.stanzaGap * scale,
-        availableH * (secondaryStanza ? 0.14 : 0)
-      );
-
-      const letterSpacingPx = (style.letterSpacing || 0) * scale;
-      const preferredPrimaryPx = Math.round(
-        style.fontSize * scale * (isVertical ? 0.92 : isPortrait ? 0.88 : isSquare ? 0.86 : 1)
-      );
-      const preferredSecondaryPx = Math.round(preferredPrimaryPx * (style.highlightMode === "dual" ? 0.84 : 0.72));
-      const minReadablePrimaryPx = Math.round(28 * scale);
-      const minReadableSecondaryPx = Math.round(22 * scale);
-
-      const useAutoFit = style.autoFitSafeZone || isVertical || isPortrait || isSquare;
-      const primaryMaxH = secondaryStanza
-        ? availableH * 0.54 - stanzaGapPx * 0.5
-        : availableH * 0.92;
-      const secondaryMaxH = availableH * 0.36 - stanzaGapPx * 0.5;
-
-      const primaryFit = fitStanzaToBox(
-        ctx,
-        primaryStanza,
-        primaryStyle.fontFamily,
-        style.fontWeight,
-        preferredPrimaryPx,
-        useAutoFit ? minReadablePrimaryPx : preferredPrimaryPx,
-        maxBlockW,
-        useAutoFit ? Math.max(90 * scale, primaryMaxH) : availableH * 2,
-        style.lineSpacing,
-        letterSpacingPx
-      );
-
-      const secondaryFit =
-        secondaryStanza && secondaryStyle
-          ? fitStanzaToBox(
-              ctx,
-              secondaryStanza,
-              secondaryStyle.fontFamily,
-              Math.max(400, style.fontWeight - 100),
-              useAutoFit
-                ? Math.min(preferredSecondaryPx, Math.round(primaryFit.fontSizePx * (style.highlightMode === "dual" ? 0.92 : 0.82)))
-                : preferredSecondaryPx,
-              useAutoFit ? minReadableSecondaryPx : preferredSecondaryPx,
-              maxBlockW,
-              useAutoFit ? Math.max(70 * scale, secondaryMaxH) : availableH * 2,
-              style.lineSpacing,
-              letterSpacingPx
-            )
-          : null;
-
-      const totalBlockH =
-        primaryFit.totalHeight +
-        (secondaryFit ? stanzaGapPx + secondaryFit.totalHeight : 0);
-
-      const blockMaxW = Math.max(primaryFit.maxRowW, secondaryFit?.maxRowW ?? 0);
-      const baseAnchorX =
-        style.align === "center" ? safe.centerX : safe.x + safe.width * 0.03;
-      const anchorX = Math.max(
-        safe.x + (style.align === "center" ? blockMaxW * 0.15 : 0),
-        Math.min(
-          safe.x + safe.width - (style.align === "center" ? blockMaxW * 0.15 : 40 * scale),
-          baseAnchorX + ((style.horizontalOffset || 0) / 100) * safe.width
-        )
-      );
-
-      const safeMinTop = safe.y + topReserve;
-      const safeMaxBottom = safe.y + safe.height - bottomReserve;
-      let presetBaseY = safe.y + topReserve + (safe.height - topReserve - bottomReserve) / 2;
-      if (style.positionPreset === "top") {
-        presetBaseY = safeMinTop + totalBlockH / 2 + 12 * scale;
-      } else if (style.positionPreset === "bottom") {
-        presetBaseY = safeMaxBottom - totalBlockH / 2 - 12 * scale;
-      } else if (style.positionPreset === "lower_third") {
-        presetBaseY = safe.y + safe.height * 0.72;
-      }
-
-      const idealCenterY =
-        presetBaseY + (style.verticalOffset / 100) * (safe.height * 0.48);
-      const unclampedTop = idealCenterY - totalBlockH / 2;
-      const primaryBaseTop = Math.max(
-        safeMinTop,
-        Math.min(safeMaxBottom - totalBlockH, unclampedTop)
-      );
-      const secondaryBaseTop = primaryBaseTop + primaryFit.totalHeight + stanzaGapPx;
-
-      // Record bounding box for editor selection overlay
-      const boxPadX = 28 * scale;
-      const boxPadY = 20 * scale;
-      const boxX =
-        style.align === "center"
-          ? anchorX - blockMaxW / 2 - boxPadX
-          : anchorX - boxPadX;
-      const boxW = blockMaxW + boxPadX * 2;
-      bounds.lyrics = {
-        x: Math.max(safe.x - 24 * scale, boxX),
-        y: primaryBaseTop - boxPadY,
-        w: Math.min(safe.width + 48 * scale, boxW),
-        h: totalBlockH + boxPadY * 2,
-      };
-
-      // Optional text container backdrop card behind both stanzas
-      if (style.textContainerEnabled && bounds.lyrics) {
-        ctx.save();
-        ctx.globalAlpha = Math.max(0.08, Math.min(0.95, style.textContainerOpacity ?? 0.55));
-        ctx.fillStyle = style.textContainerColor || "#0D0F15";
-        ctx.beginPath();
-        ctx.roundRect(
-          bounds.lyrics.x,
-          bounds.lyrics.y,
-          bounds.lyrics.w,
-          bounds.lyrics.h,
-          (style.textContainerRadius ?? 16) * scale
-        );
-        ctx.fill();
-        ctx.restore();
-      }
-
-      const slideAmt =
-        style.transitionMode === "slide"
-          ? (1 - easedEntry) * (primaryFit.lineHeightPx * 0.8)
-          : style.transitionMode === "rise"
-          ? (1 - easedEntry) * 24 * scale
-          : 0;
-
-      // 4-to-1 Countdown
-      if (style.showCountdown) {
-        const gapBefore = prevStanza
-          ? pTiming.startMs - getStanzaTiming(prevStanza).endMs
-          : pTiming.startMs;
-        const msUntilStart = pTiming.startMs - timeMs;
-        if (gapBefore >= 2400 && msUntilStart > 0 && msUntilStart <= countdownWindowMs) {
-          drawCountdown4to1(
-            ctx,
-            anchorX,
-            Math.max(safe.y + 42 * scale, primaryBaseTop - 36 * scale + slideAmt),
-            msUntilStart,
-            style.countdownSeconds || 4,
-            scale,
-            style.align,
-            primaryStyle.activeColor,
-            primaryStyle.inactiveColor
-          );
-        }
-      }
-
-      const drawLineRow = (
-        row: WrappedLine,
-        line: LyricLine,
-        xAnchor: number,
-        yTop: number,
-        fSize: number,
-        alpha: number,
-        isPrimary: boolean,
-        resolved: ResolvedStanzaStyle
-      ) => {
-        if (alpha <= 0.01) return;
-        ctx.save();
-        ctx.globalAlpha = alpha * Math.max(0.05, Math.min(1, style.opacity ?? 1));
-        ctx.font = `${isPrimary ? style.fontWeight : Math.max(400, style.fontWeight - 100)} ${fSize}px "${resolved.fontFamily}", "Inter", sans-serif`;
-        ctx.textBaseline = "middle";
-        ctx.textAlign = "left";
-
-        const drawX =
-          style.align === "center" ? xAnchor - row.totalWidth / 2 : xAnchor;
-        const drawY = yTop + (fSize * style.lineSpacing) / 2;
-
-        const isLineActive = timeMs >= line.startMs && timeMs <= line.endMs;
-        const isLineSung = timeMs > line.endMs;
-        const strokeW = Math.max(0, style.outlineWidth * scale * (isPrimary ? 1 : 0.7));
-
-        ctx.shadowColor = style.shadowColor || "rgba(0,0,0,0.68)";
-        ctx.shadowBlur = Math.max(0, (style.shadowBlur ?? 14) * scale);
-        ctx.shadowOffsetY = (style.shadowOffsetY ?? 3) * scale;
-
-        if (strokeW > 0.2) {
-          ctx.lineJoin = "round";
-          ctx.miterLimit = 2;
-          ctx.lineWidth = strokeW * 2;
-          ctx.strokeStyle = style.outlineColor;
-          drawTextWithSpacing(ctx, row.text, drawX, drawY, letterSpacingPx, true);
-        }
-
-        ctx.shadowBlur = 0;
-        ctx.shadowOffsetY = 0;
-
-        // Helper for solid or gradient fill
-        const makeHighlightFill = () => {
-          if (style.highlightMode === "gradient" || style.useGradientText) {
-            const g = ctx.createLinearGradient(drawX, drawY, drawX + Math.max(10, row.totalWidth), drawY);
-            g.addColorStop(0, resolved.activeColor);
-            g.addColorStop(1, style.secondaryHighlightColor || "#34D399");
-            return g;
+      for (let i = 0; i < stanzas.length; i++) {
+        const s = stanzas[i];
+        if (!s || s.lines.length === 0) continue;
+        const st = getStanzaTiming(s);
+        const prevSeg = segments[segments.length - 1];
+        if (!prevSeg) {
+          segments.push({
+            stanzas: [{ stanza: s, stanzaIdx: i }],
+            startMs: st.startMs,
+            endMs: st.endMs,
+            gapBeforeMs: st.startMs,
+            hasInterludeBefore: false,
+          });
+        } else {
+          const gap = Math.max(0, st.startMs - prevSeg.endMs);
+          if (style.showInterlude && gap >= interludeMinGapMs) {
+            segments.push({
+              stanzas: [{ stanza: s, stanzaIdx: i }],
+              startMs: st.startMs,
+              endMs: st.endMs,
+              gapBeforeMs: gap,
+              hasInterludeBefore: true,
+            });
+          } else {
+            prevSeg.stanzas.push({ stanza: s, stanzaIdx: i });
+            prevSeg.endMs = Math.max(prevSeg.endMs, st.endMs);
           }
-          return resolved.activeColor;
+        }
+      }
+
+      if (segments.length > 0) {
+        // Choose the active continuous segment for current playback time
+        let segIdx = segments.length - 1;
+        for (let i = 0; i < segments.length; i++) {
+          const seg = segments[i];
+          const nextSeg = segments[i + 1];
+          if (!nextSeg) {
+            segIdx = i;
+            break;
+          }
+          const switchToNextAt = nextSeg.startMs - countdownWindowMs;
+          if (timeMs < switchToNextAt) {
+            segIdx = i;
+            break;
+          }
+        }
+        const activeSeg = segments[segIdx];
+
+        const topReserve = (style.showCountdown ? 96 : 46) * scale;
+        const bottomReserve = vizReservedH + 24 * scale;
+        const maxBlockW = safe.width * 0.94;
+        const availableH = Math.max(240 * scale, safe.height - topReserve - bottomReserve);
+        const letterSpacingPx = (style.letterSpacing || 0) * scale;
+
+        const preferredFontPx = Math.round(
+          style.fontSize * scale * (isVertical ? 0.88 : isPortrait ? 0.84 : isSquare ? 0.82 : 0.94)
+        );
+        const minReadablePx = Math.round(28 * scale);
+        const useAutoFit = style.autoFitSafeZone || isVertical || isPortrait || isSquare;
+
+        // Pick a uniform font size so every line in this segment stays steady as it scrolls
+        let baseFontPx = Math.max(minReadablePx, preferredFontPx);
+        const buildReel = (fontPx: number) => {
+          const lineH = fontPx * style.lineSpacing;
+          const stanzaGapPx = Math.min(
+            Math.max(fontPx * 0.42, (style.stanzaGap || 48) * scale * 0.65),
+            lineH * 0.95
+          );
+          const entries: Array<{
+            stanza: LyricStanza;
+            stanzaIdx: number;
+            line: LyricLine;
+            resolved: ResolvedStanzaStyle;
+            rows: WrappedLine[];
+            height: number;
+            reelY: number;
+            centerY: number;
+          }> = [];
+          let cursorY = 0;
+          let maxW = 0;
+
+          for (let si = 0; si < activeSeg.stanzas.length; si++) {
+            const { stanza, stanzaIdx } = activeSeg.stanzas[si];
+            if (si > 0) cursorY += stanzaGapPx;
+            for (const line of stanza.lines) {
+              const resolved = resolveLineStyle(stanza, line, style);
+              ctx.font = `${style.fontWeight} ${fontPx}px "${resolved.fontFamily}", "Inter", sans-serif`;
+              const rows = wrapLyricLine(ctx, line, maxBlockW, letterSpacingPx);
+              for (const r of rows) {
+                if (r.totalWidth > maxW) maxW = r.totalWidth;
+              }
+              const h = Math.max(1, rows.length) * lineH;
+              entries.push({
+                stanza,
+                stanzaIdx,
+                line,
+                resolved,
+                rows,
+                height: h,
+                reelY: cursorY,
+                centerY: cursorY + h / 2,
+              });
+              cursorY += h;
+            }
+          }
+          return { entries, lineH, stanzaGapPx, maxW, totalH: cursorY };
         };
 
-        const completedCol = isPrimary
-          ? style.completedColor || resolved.activeColor
-          : style.nextStanzaColor;
+        let reel = buildReel(baseFontPx);
+        if (useAutoFit) {
+          while (baseFontPx > minReadablePx && (reel.maxW > maxBlockW || reel.lineH * 3.4 > availableH)) {
+            baseFontPx = Math.max(minReadablePx, Math.round(baseFontPx - Math.max(2, baseFontPx * 0.06)));
+            reel = buildReel(baseFontPx);
+          }
+        }
 
-        ctx.fillStyle = isPrimary
-          ? isLineSung
-            ? completedCol
-            : resolved.inactiveColor
-          : style.nextStanzaColor;
-        drawTextWithSpacing(ctx, row.text, drawX, drawY, letterSpacingPx, false);
+        if (reel.entries.length > 0) {
+          const baseAnchorX =
+            style.align === "center" ? safe.centerX : safe.x + safe.width * 0.03;
+          const anchorX = Math.max(
+            safe.x + (style.align === "center" ? reel.maxW * 0.15 : 0),
+            Math.min(
+              safe.x + safe.width - (style.align === "center" ? reel.maxW * 0.15 : 40 * scale),
+              baseAnchorX + ((style.horizontalOffset || 0) / 100) * safe.width
+            )
+          );
 
-        if (isPrimary && isLineActive && !isLineSung) {
-          // Compute clip width across words
-          let clipW = 0;
-          let activeWord: WrappedLine["words"][number] | null = null;
-          let activeWordProgress = 0;
-          for (const w of row.words) {
-            if (timeMs >= w.endMs) {
-              clipW = w.xOffset + w.width;
-            } else if (timeMs > w.startMs) {
-              const p = (timeMs - w.startMs) / Math.max(1, w.endMs - w.startMs);
-              clipW = w.xOffset + w.width * p;
-              activeWord = w;
-              activeWordProgress = p;
-              break;
-            } else {
-              break;
+          const safeMinTop = safe.y + topReserve;
+          const safeMaxBottom = safe.y + safe.height - bottomReserve;
+
+          // Position the active singing line slightly above vertical center
+          // so 1-2 sung lines drift up above and 3-4 upcoming lines glide up from below
+          let baseAnchorY = safeMinTop + availableH * 0.36;
+          if (style.positionPreset === "top") {
+            baseAnchorY = safeMinTop + reel.lineH * 1.15;
+          } else if (style.positionPreset === "bottom") {
+            baseAnchorY = safeMaxBottom - reel.lineH * 1.65;
+          } else if (style.positionPreset === "lower_third") {
+            baseAnchorY = safe.y + safe.height * 0.66;
+          }
+          const readingAnchorY = Math.max(
+            safeMinTop + reel.lineH * 0.55,
+            Math.min(
+              safeMaxBottom - reel.lineH * 0.65,
+              baseAnchorY + (style.verticalOffset / 100) * (safe.height * 0.38)
+            )
+          );
+
+          // Continuous upward scroll position (smooth steady drift + soft ease across every line)
+          const firstEntry = reel.entries[0];
+          const lastEntry = reel.entries[reel.entries.length - 1];
+          let scrollReelY = firstEntry.centerY;
+
+          if (timeMs < firstEntry.line.startMs) {
+            // Gently glide in during the lead-in countdown
+            const leadWindow = Math.max(1000, countdownWindowMs);
+            const preT = Math.max(0, Math.min(1, (firstEntry.line.startMs - timeMs) / leadWindow));
+            scrollReelY = firstEntry.centerY - preT * reel.lineH * 0.25;
+          } else if (timeMs >= lastEntry.line.startMs) {
+            // Keep drifting smoothly upward after the final line finishes so it fades out naturally
+            const sinceLastStart = timeMs - lastEntry.line.startMs;
+            const lastDur = Math.max(800, lastEntry.line.endMs - lastEntry.line.startMs);
+            const tailSec = Math.max(0, (timeMs - lastEntry.line.endMs) / 1000);
+            const withinDrift = Math.min(1, sinceLastStart / lastDur) * reel.lineH * 0.45;
+            const afterDrift = Math.min(2.6, tailSec * 0.52) * reel.lineH;
+            scrollReelY = lastEntry.centerY + withinDrift + afterDrift;
+          } else {
+            // Find the current line spanning timeMs
+            let currIdx = 0;
+            for (let i = 0; i < reel.entries.length - 1; i++) {
+              if (timeMs >= reel.entries[i].line.startMs && timeMs < reel.entries[i + 1].line.startMs) {
+                currIdx = i;
+                break;
+              }
+            }
+            const curr = reel.entries[currIdx];
+            const next = reel.entries[currIdx + 1];
+            const span = Math.max(1, next.line.startMs - curr.line.startMs);
+            const rawT = Math.max(0, Math.min(1, (timeMs - curr.line.startMs) / span));
+            // Blend steady linear drift with gentle ease-in-out so text keeps flowing upward continuously
+            const smoothT = rawT * 0.68 + easeInOutCubic(rawT) * 0.32;
+            scrollReelY = curr.centerY + (next.centerY - curr.centerY) * smoothT;
+          }
+
+          // Fade in the whole segment gently when appearing after an interlude or intro
+          const segFadeInStart = activeSeg.hasInterludeBefore
+            ? activeSeg.startMs - countdownWindowMs
+            : Math.max(0, activeSeg.startMs - countdownWindowMs - 500);
+          const segEnterAlpha =
+            timeMs < activeSeg.startMs
+              ? Math.max(0, Math.min(1, (timeMs - segFadeInStart) / 650))
+              : 1;
+
+          // Record editor bounding box around visible scrolling area
+          const boxPadX = 28 * scale;
+          const boxPadY = 18 * scale;
+          const boxX =
+            style.align === "center"
+              ? anchorX - reel.maxW / 2 - boxPadX
+              : anchorX - boxPadX;
+          const boxW = reel.maxW + boxPadX * 2;
+          bounds.lyrics = {
+            x: Math.max(safe.x - 24 * scale, boxX),
+            y: safeMinTop - boxPadY * 0.5,
+            w: Math.min(safe.width + 48 * scale, boxW),
+            h: Math.max(reel.lineH * 3, safeMaxBottom - safeMinTop) + boxPadY,
+          };
+
+          // Optional dark container behind scrolling lyrics
+          if (style.textContainerEnabled && bounds.lyrics) {
+            ctx.save();
+            ctx.globalAlpha = Math.max(0.08, Math.min(0.95, style.textContainerOpacity ?? 0.55));
+            ctx.fillStyle = style.textContainerColor || "#0D0F15";
+            ctx.beginPath();
+            ctx.roundRect(
+              bounds.lyrics.x,
+              bounds.lyrics.y,
+              bounds.lyrics.w,
+              bounds.lyrics.h,
+              (style.textContainerRadius ?? 16) * scale
+            );
+            ctx.fill();
+            ctx.restore();
+          }
+
+          // 5-to-1 Countdown before first line of the song or right after an interlude
+          if (style.showCountdown) {
+            const msUntilStart = activeSeg.startMs - timeMs;
+            const maxCountdownMs =
+              segIdx > 0
+                ? Math.min(countdownWindowMs, Math.max(0, activeSeg.gapBeforeMs - 200))
+                : Math.min(countdownWindowMs, activeSeg.startMs);
+            if (activeSeg.gapBeforeMs >= 2400 && msUntilStart > 0 && msUntilStart <= maxCountdownMs) {
+              const firstTopScreenY = readingAnchorY + (firstEntry.reelY - scrollReelY);
+              drawCountdown(
+                ctx,
+                anchorX,
+                Math.max(safe.y + 44 * scale, firstTopScreenY - 34 * scale),
+                msUntilStart,
+                Math.min(effectiveCountdownSec, Math.ceil(maxCountdownMs / 1000)),
+                scale,
+                style.align,
+                firstEntry.resolved.activeColor,
+                firstEntry.resolved.inactiveColor
+              );
             }
           }
 
-          if (style.highlightMode === "line" || style.highlightMode === "dual") {
+          // Determine which entry is actively singing or immediately next
+          const activeEntryIdx = reel.entries.findIndex(
+            (e) => timeMs >= e.line.startMs && timeMs <= e.line.endMs
+          );
+          const nextEntryIdx = reel.entries.findIndex((e) => timeMs < e.line.startMs);
+
+          const drawReelRow = (
+            row: WrappedLine,
+            line: LyricLine,
+            xAnchor: number,
+            yTop: number,
+            fSize: number,
+            alpha: number,
+            isActiveLine: boolean,
+            isSungLine: boolean,
+            isNextLine: boolean,
+            resolved: ResolvedStanzaStyle
+          ) => {
+            if (alpha <= 0.015) return;
             ctx.save();
-            if (style.glowStrength > 0) {
-              ctx.shadowColor = resolved.activeColor;
-              ctx.shadowBlur = style.glowStrength * scale;
+            ctx.globalAlpha = alpha * Math.max(0.05, Math.min(1, style.opacity ?? 1));
+            const weight = isActiveLine
+              ? style.fontWeight
+              : Math.max(400, style.fontWeight - (isNextLine || isSungLine ? 0 : 100));
+            ctx.font = `${weight} ${fSize}px "${resolved.fontFamily}", "Inter", sans-serif`;
+            ctx.textBaseline = "middle";
+            ctx.textAlign = "left";
+
+            const drawX =
+              style.align === "center" ? xAnchor - row.totalWidth / 2 : xAnchor;
+            const drawY = yTop + (fSize * style.lineSpacing) / 2;
+
+            const strokeW = Math.max(
+              0,
+              style.outlineWidth * scale * (isActiveLine ? 1 : isSungLine || isNextLine ? 0.85 : 0.65)
+            );
+
+            ctx.shadowColor = style.shadowColor || "rgba(0,0,0,0.68)";
+            ctx.shadowBlur = Math.max(0, (style.shadowBlur ?? 14) * scale * (isActiveLine ? 1 : 0.7));
+            ctx.shadowOffsetY = (style.shadowOffsetY ?? 3) * scale;
+
+            if (strokeW > 0.2) {
+              ctx.lineJoin = "round";
+              ctx.miterLimit = 2;
+              ctx.lineWidth = strokeW * 2;
+              ctx.strokeStyle = style.outlineColor;
+              drawTextWithSpacing(ctx, row.text, drawX, drawY, letterSpacingPx, true);
             }
-            ctx.fillStyle = makeHighlightFill();
-            drawTextWithSpacing(ctx, row.text, drawX, drawY, letterSpacingPx, false);
-            ctx.restore();
-          } else if (style.highlightMode === "word") {
-            ctx.save();
-            if (style.glowStrength > 0) {
-              ctx.shadowColor = resolved.activeColor;
-              ctx.shadowBlur = style.glowStrength * scale;
-            }
-            ctx.fillStyle = makeHighlightFill();
-            for (const w of row.words) {
-              if (timeMs >= w.startMs) {
-                drawTextWithSpacing(ctx, w.text, drawX + w.xOffset, drawY, letterSpacingPx, false);
+
+            ctx.shadowBlur = 0;
+            ctx.shadowOffsetY = 0;
+
+            const makeHighlightFill = () => {
+              if (style.highlightMode === "gradient" || style.useGradientText) {
+                const g = ctx.createLinearGradient(
+                  drawX,
+                  drawY,
+                  drawX + Math.max(10, row.totalWidth),
+                  drawY
+                );
+                g.addColorStop(0, resolved.activeColor);
+                g.addColorStop(1, style.secondaryHighlightColor || "#34D399");
+                return g;
               }
+              return resolved.activeColor;
+            };
+
+            const completedCol = resolved.hasExplicitRole
+              ? resolved.activeColor
+              : style.completedColor || resolved.activeColor;
+
+            // Unsung lines clearly show singer color when assigned, keeping the singer prepared
+            const upcomingFill = resolved.hasExplicitRole
+              ? resolved.activeColor
+              : isNextLine
+              ? resolved.inactiveColor
+              : style.nextStanzaColor || resolved.inactiveColor;
+
+            if (isSungLine) {
+              ctx.fillStyle = completedCol;
+              drawTextWithSpacing(ctx, row.text, drawX, drawY, letterSpacingPx, false);
+            } else if (isActiveLine) {
+              ctx.fillStyle = resolved.inactiveColor;
+              drawTextWithSpacing(ctx, row.text, drawX, drawY, letterSpacingPx, false);
+            } else {
+              ctx.fillStyle = upcomingFill;
+              drawTextWithSpacing(ctx, row.text, drawX, drawY, letterSpacingPx, false);
             }
-            ctx.restore();
-          } else if (style.highlightMode === "scale") {
-            ctx.save();
-            for (const w of row.words) {
-              if (timeMs >= w.endMs) {
-                ctx.fillStyle = makeHighlightFill();
-                drawTextWithSpacing(ctx, w.text, drawX + w.xOffset, drawY, letterSpacingPx, false);
-              } else if (timeMs >= w.startMs) {
-                const p = (timeMs - w.startMs) / Math.max(1, w.endMs - w.startMs);
-                const pop = 1 + 0.14 * Math.sin(Math.min(1, p) * Math.PI);
-                const wx = drawX + w.xOffset + w.width / 2;
+
+            if (isActiveLine && !isSungLine) {
+              let clipW = 0;
+              let activeWord: WrappedLine["words"][number] | null = null;
+              let activeWordProgress = 0;
+              for (const w of row.words) {
+                if (timeMs >= w.endMs) {
+                  clipW = w.xOffset + w.width;
+                } else if (timeMs > w.startMs) {
+                  const p = (timeMs - w.startMs) / Math.max(1, w.endMs - w.startMs);
+                  clipW = w.xOffset + w.width * p;
+                  activeWord = w;
+                  activeWordProgress = p;
+                  break;
+                } else {
+                  break;
+                }
+              }
+
+              if (style.highlightMode === "line" || style.highlightMode === "dual") {
                 ctx.save();
-                ctx.translate(wx, drawY);
-                ctx.scale(pop, pop);
                 if (style.glowStrength > 0) {
                   ctx.shadowColor = resolved.activeColor;
                   ctx.shadowBlur = style.glowStrength * scale;
                 }
                 ctx.fillStyle = makeHighlightFill();
-                drawTextWithSpacing(ctx, w.text, -w.width / 2, 0, letterSpacingPx, false);
+                drawTextWithSpacing(ctx, row.text, drawX, drawY, letterSpacingPx, false);
                 ctx.restore();
-              }
-            }
-            ctx.restore();
-          } else if (style.highlightMode === "fade") {
-            ctx.save();
-            for (const w of row.words) {
-              if (timeMs >= w.startMs) {
-                const p = Math.min(1, (timeMs - w.startMs) / Math.max(120, (w.endMs - w.startMs) * 0.85));
-                ctx.globalAlpha = alpha * Math.max(0.05, style.opacity) * p;
+              } else if (style.highlightMode === "word") {
+                ctx.save();
+                if (style.glowStrength > 0) {
+                  ctx.shadowColor = resolved.activeColor;
+                  ctx.shadowBlur = style.glowStrength * scale;
+                }
                 ctx.fillStyle = makeHighlightFill();
-                drawTextWithSpacing(ctx, w.text, drawX + w.xOffset, drawY, letterSpacingPx, false);
+                for (const w of row.words) {
+                  if (timeMs >= w.startMs) {
+                    drawTextWithSpacing(
+                      ctx,
+                      w.text,
+                      drawX + w.xOffset,
+                      drawY,
+                      letterSpacingPx,
+                      false
+                    );
+                  }
+                }
+                ctx.restore();
+              } else if (style.highlightMode === "scale") {
+                ctx.save();
+                for (const w of row.words) {
+                  if (timeMs >= w.endMs) {
+                    ctx.fillStyle = makeHighlightFill();
+                    drawTextWithSpacing(
+                      ctx,
+                      w.text,
+                      drawX + w.xOffset,
+                      drawY,
+                      letterSpacingPx,
+                      false
+                    );
+                  } else if (timeMs >= w.startMs) {
+                    const p = (timeMs - w.startMs) / Math.max(1, w.endMs - w.startMs);
+                    const pop = 1 + 0.14 * Math.sin(Math.min(1, p) * Math.PI);
+                    const wx = drawX + w.xOffset + w.width / 2;
+                    ctx.save();
+                    ctx.translate(wx, drawY);
+                    ctx.scale(pop, pop);
+                    if (style.glowStrength > 0) {
+                      ctx.shadowColor = resolved.activeColor;
+                      ctx.shadowBlur = style.glowStrength * scale;
+                    }
+                    ctx.fillStyle = makeHighlightFill();
+                    drawTextWithSpacing(ctx, w.text, -w.width / 2, 0, letterSpacingPx, false);
+                    ctx.restore();
+                  }
+                }
+                ctx.restore();
+              } else if (style.highlightMode === "fade") {
+                ctx.save();
+                for (const w of row.words) {
+                  if (timeMs >= w.startMs) {
+                    const p = Math.min(
+                      1,
+                      (timeMs - w.startMs) / Math.max(120, (w.endMs - w.startMs) * 0.85)
+                    );
+                    ctx.globalAlpha = alpha * Math.max(0.05, style.opacity) * p;
+                    ctx.fillStyle = makeHighlightFill();
+                    drawTextWithSpacing(
+                      ctx,
+                      w.text,
+                      drawX + w.xOffset,
+                      drawY,
+                      letterSpacingPx,
+                      false
+                    );
+                  }
+                }
+                ctx.restore();
+              } else {
+                // sweep, bounce, underline, gradient, neon
+                if (clipW > 0.5) {
+                  ctx.save();
+                  ctx.beginPath();
+                  ctx.rect(
+                    drawX - 12 * scale,
+                    yTop - 16 * scale,
+                    clipW + 12 * scale,
+                    fSize * style.lineSpacing + 32 * scale
+                  );
+                  ctx.clip();
+                  if (style.highlightMode === "neon" || style.glowStrength > 0) {
+                    ctx.shadowColor = resolved.activeColor;
+                    ctx.shadowBlur =
+                      (style.highlightMode === "neon"
+                        ? Math.max(24, style.glowStrength * 1.6)
+                        : style.glowStrength) * scale;
+                  }
+                  ctx.fillStyle = makeHighlightFill();
+                  drawTextWithSpacing(ctx, row.text, drawX, drawY, letterSpacingPx, false);
+                  ctx.restore();
+                }
+
+                if (style.highlightMode === "underline") {
+                  const uY = drawY + fSize * 0.56;
+                  ctx.save();
+                  ctx.fillStyle = "rgba(255,255,255,0.18)";
+                  ctx.beginPath();
+                  ctx.roundRect(drawX, uY, row.totalWidth, 4 * scale, 2 * scale);
+                  ctx.fill();
+                  ctx.fillStyle = makeHighlightFill();
+                  ctx.beginPath();
+                  ctx.roundRect(drawX, uY, Math.max(4 * scale, clipW), 4 * scale, 2 * scale);
+                  ctx.fill();
+                  ctx.restore();
+                }
+
+                if (style.highlightMode === "bounce" && activeWord) {
+                  const bx = drawX + activeWord.xOffset + activeWord.width * activeWordProgress;
+                  const bounceH = Math.sin(activeWordProgress * Math.PI) * 18 * scale;
+                  const by = drawY - fSize * 0.62 - bounceH;
+                  ctx.save();
+                  ctx.fillStyle = resolved.activeColor;
+                  ctx.shadowColor = resolved.activeColor;
+                  ctx.shadowBlur = 12 * scale;
+                  ctx.beginPath();
+                  ctx.arc(bx, by, 6.5 * scale, 0, Math.PI * 2);
+                  ctx.fill();
+                  ctx.restore();
+                }
               }
             }
             ctx.restore();
-          } else {
-            // sweep, bounce, underline, gradient, neon
-            if (clipW > 0.5) {
-              ctx.save();
-              ctx.beginPath();
-              ctx.rect(
-                drawX - 12 * scale,
-                yTop - 16 * scale,
-                clipW + 12 * scale,
-                fSize * style.lineSpacing + 32 * scale
-              );
-              ctx.clip();
-              if (style.highlightMode === "neon" || style.glowStrength > 0) {
-                ctx.shadowColor = resolved.activeColor;
-                ctx.shadowBlur =
-                  (style.highlightMode === "neon"
-                    ? Math.max(24, style.glowStrength * 1.6)
-                    : style.glowStrength) * scale;
+          };
+
+          // Spatial fade bands keep top & bottom exits buttery smooth
+          const topHardY = safe.y - reel.lineH * 0.25;
+          const topFadeEndY = safe.y + Math.max(120 * scale, reel.lineH * 1.9);
+          const bottomFadeStartY = safeMaxBottom - Math.max(100 * scale, reel.lineH * 1.4);
+          const bottomHardY = safeMaxBottom + reel.lineH * 0.35;
+
+          for (let ei = 0; ei < reel.entries.length; ei++) {
+            const entry = reel.entries[ei];
+            const entryTopY = readingAnchorY + (entry.reelY - scrollReelY);
+            const entryBottomY = entryTopY + entry.height;
+
+            // Skip lines fully outside visible viewport
+            if (entryBottomY < topHardY || entryTopY > bottomHardY) continue;
+
+            const isActiveLine = ei === activeEntryIdx;
+            const isSungLine = timeMs > entry.line.endMs;
+            const isNextLine =
+              activeEntryIdx >= 0
+                ? ei === activeEntryIdx + 1
+                : ei === nextEntryIdx;
+
+            let timeAlpha = 1;
+            if (isActiveLine) {
+              timeAlpha = 1;
+            } else if (isSungLine) {
+              // Stay clearly visible for ~1.4s after finishing, then slowly dissolve over the next ~3.6s
+              const secSinceEnd = (timeMs - entry.line.endMs) / 1000;
+              if (secSinceEnd <= 1.4) {
+                timeAlpha = 0.88 - (secSinceEnd / 1.4) * 0.14;
+              } else {
+                const fadeT = Math.min(1, (secSinceEnd - 1.4) / 3.6);
+                timeAlpha = 0.74 * (1 - Math.pow(fadeT, 1.3));
               }
-              ctx.fillStyle = makeHighlightFill();
-              drawTextWithSpacing(ctx, row.text, drawX, drawY, letterSpacingPx, false);
-              ctx.restore();
+            } else {
+              // Upcoming lines gently increase brightness as they climb toward the reading spot
+              const distBelow = Math.max(0, entryTopY + entry.height / 2 - readingAnchorY);
+              const proximity = Math.max(0, 1 - distBelow / (availableH * 0.82));
+              timeAlpha = isNextLine
+                ? Math.max(0.76, 0.56 + proximity * 0.3)
+                : Math.max(0.24, 0.32 + proximity * 0.42);
             }
 
-            if (style.highlightMode === "underline") {
-              const uY = drawY + fSize * 0.56;
-              ctx.save();
-              ctx.fillStyle = "rgba(255,255,255,0.18)";
-              ctx.beginPath();
-              ctx.roundRect(drawX, uY, row.totalWidth, 4 * scale, 2 * scale);
-              ctx.fill();
-              ctx.fillStyle = makeHighlightFill();
-              ctx.beginPath();
-              ctx.roundRect(drawX, uY, Math.max(4 * scale, clipW), 4 * scale, 2 * scale);
-              ctx.fill();
-              ctx.restore();
+            let yRow = entryTopY;
+            for (const r of entry.rows) {
+              const rowCenterY = yRow + reel.lineH / 2;
+              let spatialAlpha = 1;
+              if (rowCenterY < topFadeEndY) {
+                spatialAlpha = Math.max(
+                  0,
+                  Math.min(1, (rowCenterY - topHardY) / Math.max(1, topFadeEndY - topHardY))
+                );
+              } else if (rowCenterY > bottomFadeStartY) {
+                spatialAlpha = Math.max(
+                  0,
+                  Math.min(
+                    1,
+                    (bottomHardY - rowCenterY) / Math.max(1, bottomHardY - bottomFadeStartY)
+                  )
+                );
+              }
+
+              const finalAlpha = segEnterAlpha * timeAlpha * spatialAlpha;
+              if (finalAlpha > 0.015) {
+                drawReelRow(
+                  r,
+                  entry.line,
+                  anchorX,
+                  yRow,
+                  baseFontPx,
+                  finalAlpha,
+                  isActiveLine,
+                  isSungLine,
+                  isNextLine,
+                  entry.resolved
+                );
+              }
+              yRow += reel.lineH;
             }
-
-            if (style.highlightMode === "bounce" && activeWord) {
-              const bx = drawX + activeWord.xOffset + activeWord.width * activeWordProgress;
-              const bounceH = Math.sin(activeWordProgress * Math.PI) * 18 * scale;
-              const by = drawY - fSize * 0.62 - bounceH;
-              ctx.save();
-              ctx.fillStyle = resolved.activeColor;
-              ctx.shadowColor = resolved.activeColor;
-              ctx.shadowBlur = 12 * scale;
-              ctx.beginPath();
-              ctx.arc(bx, by, 6.5 * scale, 0, Math.PI * 2);
-              ctx.fill();
-              ctx.restore();
-            }
-          }
-        }
-        ctx.restore();
-      };
-
-      // Outgoing stanza glide
-      if (prevStanza && entryProgress < 1 && style.transitionMode !== "fade") {
-        const prevStyle = resolveStanzaStyle(prevStanza, style);
-        const prevFit = fitStanzaToBox(
-          ctx,
-          prevStanza,
-          prevStyle.fontFamily,
-          style.fontWeight,
-          primaryFit.fontSizePx,
-          minReadablePrimaryPx,
-          maxBlockW,
-          primaryMaxH,
-          style.lineSpacing,
-          letterSpacingPx
-        );
-        const outAlpha = (1 - easeOutCubic(entryProgress)) * 0.7;
-        const outOffset = -easeOutCubic(entryProgress) * prevFit.lineHeightPx * 1.05;
-        let y = primaryBaseTop + outOffset;
-        for (const item of prevFit.measured) {
-          for (const r of item.rows) {
-            drawLineRow(r, item.line, anchorX, y, prevFit.fontSizePx, outAlpha, true, prevStyle);
-            y += prevFit.lineHeightPx;
-          }
-        }
-      }
-
-      // Stanza eyebrow + singer role label
-      const primaryEyebrowParts = [
-        primaryStanza.label,
-        style.showSingerTag ? primaryStyle.roleLabel : null,
-      ].filter(Boolean);
-      if (
-        primaryEyebrowParts.length > 0 &&
-        primaryStanza.lines.length > 0 &&
-        timeMs >= pTiming.startMs - countdownWindowMs - 600
-      ) {
-        ctx.save();
-        ctx.globalAlpha = 0.85 * easedEntry;
-        ctx.font = `600 ${Math.round(16 * scale)}px "Inter", sans-serif`;
-        ctx.fillStyle = primaryStyle.activeColor;
-        ctx.textAlign = style.align;
-        ctx.textBaseline = "bottom";
-        ctx.fillText(
-          primaryEyebrowParts.join(" · "),
-          anchorX,
-          primaryBaseTop - 10 * scale + slideAmt
-        );
-        ctx.restore();
-      }
-
-      // Primary Stanza
-      let yPrimary = primaryBaseTop + slideAmt;
-      for (const item of primaryFit.measured) {
-        for (const r of item.rows) {
-          drawLineRow(
-            r,
-            item.line,
-            anchorX,
-            yPrimary,
-            primaryFit.fontSizePx,
-            prevStanza ? Math.max(0.25, easedEntry) : easedEntry,
-            true,
-            primaryStyle
-          );
-          yPrimary += primaryFit.lineHeightPx;
-        }
-      }
-
-      // Secondary (Upcoming) Stanza
-      if (secondaryFit && secondaryStanza && secondaryStyle) {
-        const secBaseAlpha = style.highlightMode === "dual" ? 0.78 : 0.56;
-        const secAlpha = secBaseAlpha * (prevStanza ? 0.35 + 0.65 * easedEntry : easedEntry);
-        const secEyebrowParts = [
-          secondaryStanza.label,
-          style.showSingerTag ? secondaryStyle.roleLabel : null,
-        ].filter(Boolean);
-
-        if (secEyebrowParts.length > 0) {
-          ctx.save();
-          ctx.globalAlpha = secAlpha * 0.92;
-          ctx.font = `500 ${Math.round(14 * scale)}px "Inter", sans-serif`;
-          ctx.fillStyle = secondaryStyle.activeColor;
-          ctx.textAlign = style.align;
-          ctx.textBaseline = "bottom";
-          ctx.fillText(
-            secEyebrowParts.join(" · "),
-            anchorX,
-            secondaryBaseTop - 8 * scale + slideAmt
-          );
-          ctx.restore();
-        }
-
-        let ySecondary = secondaryBaseTop + slideAmt;
-        for (const item of secondaryFit.measured) {
-          for (const r of item.rows) {
-            drawLineRow(
-              r,
-              item.line,
-              anchorX,
-              ySecondary,
-              secondaryFit.fontSizePx,
-              secAlpha,
-              false,
-              secondaryStyle
-            );
-            ySecondary += secondaryFit.lineHeightPx;
           }
         }
       }

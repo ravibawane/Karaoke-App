@@ -8,6 +8,7 @@ import { PreviewStage } from "./components/PreviewStage";
 import { ProjectDashboard } from "./components/ProjectDashboard";
 import { PropertiesInspector } from "./components/PropertiesInspector";
 import { ShortcutsModal } from "./components/ShortcutsModal";
+import { StemStudioModal } from "./components/StemStudioModal";
 import { TimelineEditor } from "./components/TimelineEditor";
 import { TopBar } from "./components/TopBar";
 import {
@@ -15,7 +16,10 @@ import {
   createDemoProject,
   encodeAiSyncWavBlob,
   encodeWavBlob,
+  mixFiveStemsToKaraokeBuffers,
   separateAudioStems,
+  separateFiveStems,
+  type FiveStemBuffers,
 } from "./lib/audioSeparation";
 import { smartImportLyrics } from "./lib/lyricImport";
 import {
@@ -39,6 +43,7 @@ import {
 import {
   DEFAULT_BRANDING,
   DEFAULT_EXPORT,
+  DEFAULT_FIVE_STEM_MIXER,
   DEFAULT_MIXER,
   DEFAULT_STYLE,
   DEFAULT_TRACK_STATES,
@@ -47,8 +52,10 @@ import {
   SEPARATION_MODES,
   type BrandingSettings,
   type ExportSettings,
+  type FiveStemMixerState,
   type InspectorTabId,
   type LeftToolId,
+  type LyricLine,
   type LyricStanza,
   type LyricStyle,
   type ManualSyncGranularity,
@@ -58,10 +65,12 @@ import {
   type ProjectAsset,
   type ProjectRecord,
   type ResolutionPreset,
+  type SavedLyricsRecord,
   type SavedTemplate,
   type SelectedElementType,
   type SeparationMode,
   type SingerStylePreset,
+  type StemId,
   type SyncMode,
   type SyncStatus,
   type TrackStates,
@@ -81,6 +90,7 @@ interface SnapshotState {
 
 const PROJECTS_KEY = "cadence_projects_v2";
 const CUSTOM_TPL_KEY = "cadence_custom_templates_v1";
+const SAVED_LYRICS_KEY = "cadence_saved_lyrics_v1";
 
 function arrayBufferToBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
@@ -148,6 +158,9 @@ export default function App() {
   const [customTemplates, setCustomTemplates] = useState<SavedTemplate[]>(() =>
     loadJson<SavedTemplate[]>(CUSTOM_TPL_KEY, [])
   );
+  const [savedLyrics, setSavedLyrics] = useState<SavedLyricsRecord[]>(() =>
+    loadJson<SavedLyricsRecord[]>(SAVED_LYRICS_KEY, [])
+  );
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [projectName, setProjectName] = useState("Untitled Project");
   const [projectStatus, setProjectStatus] = useState<"draft" | "exported">("draft");
@@ -177,22 +190,29 @@ export default function App() {
   const [exportSettings, setExportSettings] = useState<ExportSettings>(DEFAULT_EXPORT);
   const [assets, setAssets] = useState<ProjectAsset[]>([]);
 
-  // Undo / Redo history
+  // Undo / Redo history (refs prevent React StrictMode double-updater bugs)
   const [historyPast, setHistoryPast] = useState<SnapshotState[]>([]);
   const [historyFuture, setHistoryFuture] = useState<SnapshotState[]>([]);
+  const historyPastRef = useRef<SnapshotState[]>([]);
+  const historyFutureRef = useRef<SnapshotState[]>([]);
+  const snapshotRef = useRef<SnapshotState>({ stanzas, style, branding, overlays });
+  snapshotRef.current = { stanzas, style, branding, overlays };
+
   const pushUndo = useCallback(() => {
-    setHistoryPast((past) => [
-      ...past.slice(-29),
-      {
-        stanzas: structuredClone(stanzas),
-        style: structuredClone(style),
-        branding: structuredClone(branding),
-        overlays: structuredClone(overlays),
-      },
-    ]);
+    const cur = snapshotRef.current;
+    const snap: SnapshotState = {
+      stanzas: structuredClone(cur.stanzas),
+      style: structuredClone(cur.style),
+      branding: structuredClone(cur.branding),
+      overlays: structuredClone(cur.overlays),
+    };
+    const nextPast = [...historyPastRef.current.slice(-29), snap];
+    historyPastRef.current = nextPast;
+    historyFutureRef.current = [];
+    setHistoryPast(nextPast);
     setHistoryFuture([]);
     setSaveStatus("unsaved");
-  }, [stanzas, style, branding, overlays]);
+  }, []);
 
   // Audio state
   const [audioFileName, setAudioFileName] = useState<string | null>(null);
@@ -206,6 +226,12 @@ export default function App() {
   const [separationProgress, setSeparationProgress] = useState(0);
   const [separationStage, setSeparationStage] = useState("");
   const [monoFallback, setMonoFallback] = useState(false);
+  const [isStemStudioOpen, setIsStemStudioOpen] = useState(false);
+  const [fiveStemMixer, setFiveStemMixer] = useState<FiveStemMixerState>(DEFAULT_FIVE_STEM_MIXER);
+  const [isSeparatingFiveStems, setIsSeparatingFiveStems] = useState(false);
+  const [fiveStemProgress, setFiveStemProgress] = useState(0);
+  const [fiveStemStage, setFiveStemStage] = useState("");
+  const [fiveStemsVersion, setFiveStemsVersion] = useState(0);
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
   const [isCreatingBed, setIsCreatingBed] = useState(false);
   const [bgmName, setBgmName] = useState<string | null>(null);
@@ -237,6 +263,7 @@ export default function App() {
   const [loopEnabled, setLoopEnabled] = useState(false);
   const [loopStartMs, setLoopStartMs] = useState(0);
   const [loopEndMs, setLoopEndMs] = useState(0);
+  const [isFullscreenPreview, setIsFullscreenPreview] = useState(false);
 
   // Media elements
   const [backdropImage, setBackdropImage] = useState<HTMLImageElement | null>(null);
@@ -255,6 +282,8 @@ export default function App() {
   const stemCacheRef = useRef<Map<SeparationMode, { instrumental: AudioBuffer; vocalGuide: AudioBuffer }>>(
     new Map()
   );
+  const fiveStemsRef = useRef<FiveStemBuffers | null>(null);
+  const fiveStemCacheRef = useRef<Map<string, FiveStemBuffers>>(new Map());
 
   const instSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const vocalSourceRef = useRef<AudioBufferSourceNode | null>(null);
@@ -311,6 +340,14 @@ export default function App() {
 
   const hasAudio = durationMs > 0;
   const flatLines = useMemo(() => flattenLines(stanzas), [stanzas]);
+  const selectedLineContext = useMemo(() => {
+    if (!selectedLineId) return null;
+    for (const s of stanzas) {
+      const l = s.lines.find((item) => item.id === selectedLineId);
+      if (l) return { stanza: s, line: l };
+    }
+    return null;
+  }, [stanzas, selectedLineId]);
   const selectedOverlay = useMemo(
     () => overlays.find((o) => o.id === selectedOverlayId) ?? null,
     [overlays, selectedOverlayId]
@@ -334,6 +371,15 @@ export default function App() {
       // ignore quota
     }
   }, [customTemplates]);
+
+  // Persist saved lyrics library
+  useEffect(() => {
+    try {
+      localStorage.setItem(SAVED_LYRICS_KEY, JSON.stringify(savedLyrics));
+    } catch {
+      // ignore quota
+    }
+  }, [savedLyrics]);
 
   // Load preset backdrop image
   useEffect(() => {
@@ -459,6 +505,10 @@ export default function App() {
       originalBufferRef.current = null;
       instBufferRef.current = null;
       vocalBufferRef.current = null;
+      fiveStemsRef.current = null;
+      fiveStemCacheRef.current.clear();
+      setFiveStemsVersion((v) => v + 1);
+      setFiveStemMixer(DEFAULT_FIVE_STEM_MIXER);
       bgmBufferRef.current = null;
       if (bgmUrlRef.current) {
         URL.revokeObjectURL(bgmUrlRef.current);
@@ -489,6 +539,8 @@ export default function App() {
       setLoopEndMs(0);
       setIsReviewing(false);
       setSelectedWordIndex(0);
+      historyPastRef.current = [];
+      historyFutureRef.current = [];
       setHistoryPast([]);
       setHistoryFuture([]);
       setCurrentTimeMs(0);
@@ -526,12 +578,18 @@ export default function App() {
     originalBufferRef.current = null;
     instBufferRef.current = null;
     vocalBufferRef.current = null;
+    fiveStemsRef.current = null;
+    fiveStemCacheRef.current.clear();
+    setFiveStemsVersion((v) => v + 1);
+    setFiveStemMixer(DEFAULT_FIVE_STEM_MIXER);
     setLoopEnabled(false);
     setLoopStartMs(0);
     setLoopEndMs(0);
     setIsReviewing(false);
     setSelectedWordIndex(0);
     setSelectedLineId(proj.stanzas?.[0]?.lines?.[0]?.id ?? null);
+    historyPastRef.current = [];
+    historyFutureRef.current = [];
     setHistoryPast([]);
     setHistoryFuture([]);
     setCurrentTimeMs(0);
@@ -651,6 +709,18 @@ export default function App() {
     const instGain = ctx.createGain();
     const vocalGain = ctx.createGain();
     const bgmGain = ctx.createGain();
+    instGain.gain.value =
+      !trackStates.audio.visible || mixer.instrumentalMuted || mixer.vocalSolo
+        ? 0
+        : mixer.instrumentalVolume;
+    vocalGain.gain.value = !trackStates.audio.visible
+      ? 0
+      : mixer.vocalSolo
+      ? 1.0
+      : mixer.guideVocalPercent / 100;
+    bgmGain.gain.value =
+      !trackStates.bgm.visible || mixer.bgmMuted || mixer.vocalSolo ? 0 : mixer.bgmVolume;
+    master.gain.value = mixer.masterVolume;
     instGain.connect(master);
     vocalGain.connect(master);
     bgmGain.connect(master);
@@ -1057,6 +1127,111 @@ export default function App() {
     [pausePlayback, startPlaybackFrom, assignBufferToElement, showNotice]
   );
 
+  // 5-Stem Vocal Studio Separation & Mix Application
+  const runFiveStemSeparation = useCallback(
+    async (mode: SeparationMode, hiFi: boolean) => {
+      const src = originalBufferRef.current;
+      if (!src) return;
+      const safeMode: SeparationMode = mode === "original" ? "adaptive_spectral" : mode;
+      const cacheKey = `${safeMode}_${hiFi ? "hifi" : "std"}`;
+      const cached = fiveStemCacheRef.current.get(cacheKey);
+      if (cached) {
+        fiveStemsRef.current = cached;
+        setSeparationMode(safeMode);
+        setMonoFallback(cached.monoFallback);
+        setFiveStemsVersion((v) => v + 1);
+        return;
+      }
+
+      setIsSeparatingFiveStems(true);
+      setFiveStemProgress(4);
+      setFiveStemStage(hiFi ? "Initializing Hi-Fi 5-stem separation..." : "Initializing 5-stem separation...");
+      setSeparationMode(safeMode);
+      try {
+        const result = await separateFiveStems(src, safeMode, hiFi, (pct, stg) => {
+          setFiveStemProgress(pct);
+          setFiveStemStage(stg);
+        });
+        fiveStemCacheRef.current.set(cacheKey, result);
+        fiveStemsRef.current = result;
+        setMonoFallback(result.monoFallback);
+        setFiveStemsVersion((v) => v + 1);
+      } catch (err) {
+        showNotice("error", err instanceof Error ? err.message : "5-stem separation failed.");
+      } finally {
+        setIsSeparatingFiveStems(false);
+      }
+    },
+    [showNotice]
+  );
+
+  const handleOpenStemStudio = useCallback(() => {
+    if (!originalBufferRef.current) {
+      showNotice("info", "Upload an audio track first to open the 5-Stem Vocal Studio.");
+      return;
+    }
+    pausePlayback();
+    setIsStemStudioOpen(true);
+    const activeMode: SeparationMode =
+      separationMode === "original" ? "adaptive_spectral" : separationMode;
+    const cacheKey = `${activeMode}_${fiveStemMixer.hiFi ? "hifi" : "std"}`;
+    if (!fiveStemsRef.current || !fiveStemCacheRef.current.has(cacheKey)) {
+      void runFiveStemSeparation(activeMode, fiveStemMixer.hiFi);
+    }
+  }, [pausePlayback, separationMode, fiveStemMixer.hiFi, runFiveStemSeparation, showNotice]);
+
+  const handleApplyFiveStemMix = useCallback(
+    (nextState: FiveStemMixerState) => {
+      const stems = fiveStemsRef.current;
+      if (!stems) return;
+      const { instrumental, vocalGuide } = mixFiveStemsToKaraokeBuffers(stems, nextState);
+      instBufferRef.current = instrumental;
+      vocalBufferRef.current = vocalGuide;
+      assignBufferToElement(instElRef, instUrlRef, instrumental);
+      assignBufferToElement(vocalElRef, vocalUrlRef, vocalGuide);
+      setFiveStemMixer(nextState);
+      // Set main mixer to unity so preview & exported video match the 5-stem mix 1:1
+      setMixer((prev) => ({
+        ...prev,
+        guideVocalPercent: 100,
+        instrumentalVolume: 1.0,
+        instrumentalMuted: false,
+        vocalSolo: false,
+      }));
+      const anyInstAudible =
+        (!nextState.stems.bass.muted && nextState.stems.bass.volume > 0.01) ||
+        (!nextState.stems.drums.muted && nextState.stems.drums.volume > 0.01) ||
+        (!nextState.stems.other.muted && nextState.stems.other.volume > 0.01);
+      setWaveformPeaks(
+        computeWaveformPeaks(anyInstAudible ? instrumental : vocalGuide, 1600)
+      );
+      setIsStemStudioOpen(false);
+      setSaveStatus("unsaved");
+      showNotice("success", "5-stem vocal mix applied to preview and video export.");
+    },
+    [assignBufferToElement, showNotice]
+  );
+
+  const handleDownloadSingleStem = useCallback(
+    (id: StemId) => {
+      const stems = fiveStemsRef.current;
+      if (!stems) return;
+      const slug = (songTitle || audioFileName || "track")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "");
+      const labelMap: Record<StemId, string> = {
+        leadVocals: "lead-vocals",
+        backingVocals: "backing-vocals",
+        bass: "bass",
+        drums: "drums",
+        other: "other",
+      };
+      triggerDownload(encodeWavBlob(stems[id]), `${slug || "track"}-${labelMap[id]}.wav`);
+    },
+    [songTitle, audioFileName]
+  );
+
   const handleAudioFileSelected = useCallback(
     async (file: File) => {
       setIsLoadingAudio(true);
@@ -1067,6 +1242,10 @@ export default function App() {
         const decoded = await ctx.decodeAudioData(rawBytes.slice(0));
         originalBufferRef.current = decoded;
         stemCacheRef.current.clear();
+        fiveStemsRef.current = null;
+        fiveStemCacheRef.current.clear();
+        setFiveStemsVersion((v) => v + 1);
+        setFiveStemMixer(DEFAULT_FIVE_STEM_MIXER);
         setAudioFileName(file.name);
         setAudioSampleRate(decoded.sampleRate);
         setAudioChannels(decoded.numberOfChannels);
@@ -1132,6 +1311,10 @@ export default function App() {
         const demo = await createDemoProject();
         originalBufferRef.current = demo.audioBuffer;
         stemCacheRef.current.clear();
+        fiveStemsRef.current = null;
+        fiveStemCacheRef.current.clear();
+        setFiveStemsVersion((v) => v + 1);
+        setFiveStemMixer(DEFAULT_FIVE_STEM_MIXER);
         const dur = Math.round(demo.audioBuffer.duration * 1000);
         setActiveProjectId(uid("proj"));
         setProjectName(demo.title);
@@ -1522,6 +1705,117 @@ export default function App() {
     setSelectedLineId(next[0]?.lines[0]?.id ?? null);
     showNotice("info", "Lyrics spaced evenly across the track (marked Needs review).");
   }, [rawLyrics, durationMs, pushUndo, showNotice]);
+
+  // Saved Lyrics Library Handlers
+  const handleSaveCurrentLyrics = useCallback(
+    (titleOverride?: string, artistOverride?: string) => {
+      const cleanedRaw = rawLyrics.trim() || stanzasToRawText(stanzas).trim();
+      if (!cleanedRaw) {
+        showNotice("error", "Add or paste lyrics before saving to your library.");
+        return;
+      }
+      const finalTitle =
+        (titleOverride ?? songTitle).trim() || projectName.trim() || "Untitled Song";
+      const finalArtist = (artistOverride ?? songArtist).trim();
+      const totalLines = cleanedRaw
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0).length;
+      const clonedStanzas =
+        stanzas.length > 0
+          ? JSON.parse(JSON.stringify(stanzas)) as LyricStanza[]
+          : undefined;
+      const hasTimestamps = Boolean(
+        clonedStanzas &&
+          clonedStanzas.some((s) =>
+            s.lines.some(
+              (l) =>
+                l.syncStatus === "ai" ||
+                l.syncStatus === "manual" ||
+                l.endMs > l.startMs
+            )
+          )
+      );
+
+      const matchKey = `${finalTitle.toLowerCase()}::${finalArtist.toLowerCase()}`;
+      let wasUpdated = false;
+      setSavedLyrics((prev) => {
+        const existingIdx = prev.findIndex(
+          (item) => `${item.title.toLowerCase()}::${item.artist.toLowerCase()}` === matchKey
+        );
+        const record: SavedLyricsRecord = {
+          id: existingIdx >= 0 ? prev[existingIdx].id : uid("lyrics"),
+          title: finalTitle,
+          artist: finalArtist,
+          rawLyrics: cleanedRaw,
+          stanzas: clonedStanzas,
+          hasTimestamps,
+          lineCount: totalLines,
+          updatedAt: Date.now(),
+        };
+        if (existingIdx >= 0) {
+          wasUpdated = true;
+          return [record, ...prev.filter((_, i) => i !== existingIdx)];
+        }
+        return [record, ...prev];
+      });
+      showNotice(
+        "success",
+        wasUpdated
+          ? `Updated saved lyrics for "${finalTitle}".`
+          : `Saved lyrics for "${finalTitle}" to your library.`
+      );
+    },
+    [rawLyrics, stanzas, songTitle, songArtist, projectName, showNotice]
+  );
+
+  const handleLoadSavedLyrics = useCallback(
+    (record: SavedLyricsRecord, includeTimestamps: boolean) => {
+      pushUndo();
+      setSongTitle(record.title);
+      setSongArtist(record.artist);
+      setRawLyrics(record.rawLyrics);
+
+      if (includeTimestamps && record.stanzas && record.stanzas.length > 0) {
+        const fresh: LyricStanza[] = record.stanzas.map((s) => ({
+          ...s,
+          id: uid("stanza"),
+          lines: s.lines.map((l) => ({
+            ...l,
+            id: uid("line"),
+            words: l.words ? l.words.map((w) => ({ ...w })) : [],
+          })),
+        }));
+        setStanzas(fresh);
+        setSelectedLineId(fresh[0]?.lines[0]?.id ?? null);
+        showNotice("success", `Loaded "${record.title}" with saved timestamps & colors.`);
+      } else {
+        const next = distributeLyricsToStanzas(record.rawLyrics, durationMs || 180000).map((s) => ({
+          ...s,
+          singerRole: "duet" as const,
+          lines: s.lines.map((l) => ({
+            ...l,
+            timingPrecision: "line" as const,
+            syncStatus: "unsynced" as const,
+          })),
+        }));
+        setStanzas(next);
+        setSelectedLineId(next[0]?.lines[0]?.id ?? null);
+        showNotice(
+          "info",
+          `Loaded lyrics text for "${record.title}". Run AI Sync or Manual Sync to time it.`
+        );
+      }
+    },
+    [durationMs, pushUndo, showNotice]
+  );
+
+  const handleDeleteSavedLyrics = useCallback(
+    (id: string) => {
+      setSavedLyrics((prev) => prev.filter((item) => item.id !== id));
+      showNotice("info", "Removed saved lyrics from library.");
+    },
+    [showNotice]
+  );
 
   const handleUpdateLineTiming = useCallback(
     (lineId: string, startMs: number, endMs: number, status?: SyncStatus) => {
@@ -1970,6 +2264,37 @@ export default function App() {
     [pushUndo]
   );
 
+  const handleDeleteStanza = useCallback(
+    (stanzaId: string) => {
+      pushUndo();
+      setStanzas((prev) => {
+        const target = prev.find((s) => s.id === stanzaId);
+        if (target && selectedLineId && target.lines.some((l) => l.id === selectedLineId)) {
+          setSelectedLineId(null);
+        }
+        return prev.filter((s) => s.id !== stanzaId);
+      });
+      showNotice("info", "Stanza deleted. Click Undo to restore it.");
+    },
+    [pushUndo, selectedLineId, showNotice]
+  );
+
+  const handleUpdateLineStyle = useCallback(
+    (
+      lineId: string,
+      patch: Partial<Pick<LyricLine, "singerRole" | "activeColor" | "inactiveColor" | "fontFamily">>
+    ) => {
+      pushUndo();
+      setStanzas((prev) =>
+        prev.map((s) => ({
+          ...s,
+          lines: s.lines.map((l) => (l.id === lineId ? { ...l, ...patch } : l)),
+        }))
+      );
+    },
+    [pushUndo]
+  );
+
   // Overlays
   const handleAddOverlay = useCallback(() => {
     pushUndo();
@@ -1994,48 +2319,54 @@ export default function App() {
     setSelectedElement("overlay");
   }, [durationMs, pushUndo]);
 
-  // Undo / Redo Execution
+  // Undo / Redo Execution (atomic & StrictMode-safe)
   const handleUndo = useCallback(() => {
-    setHistoryPast((past) => {
-      if (past.length === 0) return past;
-      const last = past[past.length - 1];
-      setHistoryFuture((f) => [
-        {
-          stanzas: structuredClone(stanzas),
-          style: structuredClone(style),
-          branding: structuredClone(branding),
-          overlays: structuredClone(overlays),
-        },
-        ...f.slice(0, 29),
-      ]);
-      setStanzas(last.stanzas);
-      setStyle(last.style);
-      setBranding(last.branding);
-      setOverlays(last.overlays);
-      return past.slice(0, -1);
-    });
-  }, [stanzas, style, branding, overlays]);
+    const past = historyPastRef.current;
+    if (past.length === 0) return;
+    const last = past[past.length - 1];
+    const cur = snapshotRef.current;
+    const currentSnap: SnapshotState = {
+      stanzas: structuredClone(cur.stanzas),
+      style: structuredClone(cur.style),
+      branding: structuredClone(cur.branding),
+      overlays: structuredClone(cur.overlays),
+    };
+    const nextPast = past.slice(0, -1);
+    const nextFuture = [currentSnap, ...historyFutureRef.current.slice(0, 29)];
+    historyPastRef.current = nextPast;
+    historyFutureRef.current = nextFuture;
+    setHistoryPast(nextPast);
+    setHistoryFuture(nextFuture);
+    setStanzas(last.stanzas);
+    setStyle(last.style);
+    setBranding(last.branding);
+    setOverlays(last.overlays);
+    setSaveStatus("unsaved");
+  }, []);
 
   const handleRedo = useCallback(() => {
-    setHistoryFuture((future) => {
-      if (future.length === 0) return future;
-      const next = future[0];
-      setHistoryPast((p) => [
-        ...p.slice(-29),
-        {
-          stanzas: structuredClone(stanzas),
-          style: structuredClone(style),
-          branding: structuredClone(branding),
-          overlays: structuredClone(overlays),
-        },
-      ]);
-      setStanzas(next.stanzas);
-      setStyle(next.style);
-      setBranding(next.branding);
-      setOverlays(next.overlays);
-      return future.slice(1);
-    });
-  }, [stanzas, style, branding, overlays]);
+    const future = historyFutureRef.current;
+    if (future.length === 0) return;
+    const next = future[0];
+    const cur = snapshotRef.current;
+    const currentSnap: SnapshotState = {
+      stanzas: structuredClone(cur.stanzas),
+      style: structuredClone(cur.style),
+      branding: structuredClone(cur.branding),
+      overlays: structuredClone(cur.overlays),
+    };
+    const nextPast = [...historyPastRef.current.slice(-29), currentSnap];
+    const nextFuture = future.slice(1);
+    historyPastRef.current = nextPast;
+    historyFutureRef.current = nextFuture;
+    setHistoryPast(nextPast);
+    setHistoryFuture(nextFuture);
+    setStanzas(next.stanzas);
+    setStyle(next.style);
+    setBranding(next.branding);
+    setOverlays(next.overlays);
+    setSaveStatus("unsaved");
+  }, []);
 
   // Tap-to-Sync
   const handleToggleTapSync = useCallback(() => {
@@ -2084,6 +2415,11 @@ export default function App() {
       const mod = e.ctrlKey || e.metaKey;
 
       if (e.key === "Escape") {
+        if (isFullscreenPreview) {
+          setIsFullscreenPreview(false);
+          if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+          return;
+        }
         if (loopEnabledRef.current) {
           setLoopEnabled(false);
           return;
@@ -2150,17 +2486,38 @@ export default function App() {
         e.preventDefault();
         const step = syncMode === "manual" ? (e.shiftKey ? 5000 : 1000) : e.shiftKey ? 50 : 500;
         handleSeekMs(currentTimeMsRef.current - step);
+      } else if (e.code === "Home" && hasAudio) {
+        e.preventDefault();
+        handleSeekMs(0);
+      } else if (!mod && (e.key === "f" || e.key === "F")) {
+        e.preventDefault();
+        setIsFullscreenPreview((prev) => {
+          const next = !prev;
+          if (next) stageContainerRef.current?.requestFullscreen?.().catch(() => {});
+          else if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+          return next;
+        });
       } else if (e.code === "ArrowRight" && hasAudio) {
         e.preventDefault();
         const step = syncMode === "manual" ? (e.shiftKey ? 5000 : 1000) : e.shiftKey ? 50 : 500;
         handleSeekMs(currentTimeMsRef.current + step);
       }
     };
+    const onFullscreenChange = () => {
+      if (!document.fullscreenElement) {
+        setIsFullscreenPreview(false);
+      }
+    };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+    };
   }, [
     view,
     hasAudio,
+    isFullscreenPreview,
     syncMode,
     flatLines,
     isTapSyncActive,
@@ -2364,7 +2721,14 @@ export default function App() {
         }
         previewQuality={previewQuality}
         onPreviewQualityChange={setPreviewQuality}
-        onFullscreenPreview={() => stageContainerRef.current?.requestFullscreen?.().catch(() => {})}
+        onFullscreenPreview={() => {
+          setIsFullscreenPreview((prev) => {
+            const next = !prev;
+            if (next) stageContainerRef.current?.requestFullscreen?.().catch(() => {});
+            else if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+            return next;
+          });
+        }}
         onOpenShortcuts={() => setShortcutsOpen(true)}
         onExportClick={() => setExportModalOpen(true)}
         isExporting={isExporting}
@@ -2458,6 +2822,9 @@ export default function App() {
             onNormalizeAudio={handleNormalizeAudio}
             onDetectSilence={handleDetectSilence}
             silenceSummary={silenceSummary}
+            onOpenStemStudio={handleOpenStemStudio}
+            hasFiveStems={Boolean(fiveStemsRef.current)}
+            fiveStemMixer={fiveStemMixer}
             songTitle={songTitle}
             songArtist={songArtist}
             onSongTitleChange={setSongTitle}
@@ -2466,6 +2833,10 @@ export default function App() {
             onRawLyricsChange={setRawLyrics}
             onImportLyricsFile={handleImportLyricsFile}
             onAutoDistribute={handleAutoDistribute}
+            savedLyrics={savedLyrics}
+            onSaveCurrentLyrics={handleSaveCurrentLyrics}
+            onLoadSavedLyrics={handleLoadSavedLyrics}
+            onDeleteSavedLyrics={handleDeleteSavedLyrics}
             onAiSyncLyrics={() => void handleAiSyncLyrics(false)}
             onAiTranscribe={handleAiTranscribe}
             isSyncing={isSyncing}
@@ -2530,13 +2901,36 @@ export default function App() {
               ]);
               setSelectedLineId(line.id);
             }}
-            onUpdateStanzaStyle={(stanzaId, patch) => {
+            onUpdateStanzaStyle={(stanzaId, patch, clearLineOverrides) => {
               pushUndo();
-              setStanzas((prev) => prev.map((s) => (s.id === stanzaId ? { ...s, ...patch } : s)));
+              setStanzas((prev) =>
+                prev.map((s) => {
+                  if (s.id !== stanzaId) return s;
+                  return {
+                    ...s,
+                    ...patch,
+                    lines: clearLineOverrides
+                      ? s.lines.map((l) => ({
+                          ...l,
+                          singerRole: undefined,
+                          activeColor: undefined,
+                          inactiveColor: undefined,
+                          fontFamily: undefined,
+                        }))
+                      : s.lines,
+                  };
+                })
+              );
             }}
+            onUpdateLineStyle={handleUpdateLineStyle}
+            onDeleteStanza={handleDeleteStanza}
             onUpdateStanzaLabel={(stanzaId, label) =>
               setStanzas((prev) => prev.map((s) => (s.id === stanzaId ? { ...s, label } : s)))
             }
+            canUndo={historyPast.length > 0}
+            canRedo={historyFuture.length > 0}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
             overlays={overlays}
             selectedOverlayId={selectedOverlayId}
             onAddOverlay={handleAddOverlay}
@@ -2586,6 +2980,7 @@ export default function App() {
           isPlaying={isPlaying}
           currentTimeMs={currentTimeMs}
           durationMs={durationMs}
+          waveformPeaks={waveformPeaks}
           stanzas={stanzas}
           style={style}
           onStyleChange={(patch) => setStyle((prev) => ({ ...prev, ...patch }))}
@@ -2621,6 +3016,15 @@ export default function App() {
           onTapStamp={handleTapStamp}
           tapNextLineText={flatLines[tapCursor]?.text ?? null}
           stageContainerRef={stageContainerRef}
+          isFullscreen={isFullscreenPreview}
+          onToggleFullscreen={() => {
+            setIsFullscreenPreview((prev) => {
+              const next = !prev;
+              if (next) stageContainerRef.current?.requestFullscreen?.().catch(() => {});
+              else if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+              return next;
+            });
+          }}
         />
 
         <PropertiesInspector
@@ -2638,6 +3042,8 @@ export default function App() {
               },
             }))
           }
+          selectedLineContext={selectedLineContext}
+          onUpdateLineStyle={handleUpdateLineStyle}
           branding={branding}
           onBrandingChange={(patch) => setBranding((prev) => ({ ...prev, ...patch }))}
           selectedOverlay={selectedOverlay}
@@ -2735,6 +3141,8 @@ export default function App() {
           }}
           onUpdateLineTiming={handleUpdateLineTiming}
           onUpdateWordTiming={handleUpdateWordTiming}
+          style={style}
+          onUpdateLineStyle={handleUpdateLineStyle}
           onNudgeSelected={handleNudgeSelected}
           onSetStartToPlayhead={handleSetStartToPlayhead}
           onSetEndToPlayhead={handleSetEndToPlayhead}
@@ -2806,6 +3214,32 @@ export default function App() {
       />
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+
+      <StemStudioModal
+        open={isStemStudioOpen}
+        onClose={() => setIsStemStudioOpen(false)}
+        songTitle={songTitle}
+        audioFileName={audioFileName}
+        durationMs={durationMs}
+        separationMode={separationMode === "original" ? "adaptive_spectral" : separationMode}
+        onChangeSeparationMode={(mode) => {
+          void runFiveStemSeparation(mode, fiveStemMixer.hiFi);
+        }}
+        fiveStems={fiveStemsRef.current}
+        fiveStemsVersion={fiveStemsVersion}
+        isSeparating={isSeparatingFiveStems}
+        progress={fiveStemProgress}
+        stage={fiveStemStage}
+        mixerState={fiveStemMixer}
+        onMixerStateChange={setFiveStemMixer}
+        onToggleHiFi={(hiFi) => {
+          setFiveStemMixer((prev) => ({ ...prev, hiFi }));
+          void runFiveStemSeparation(separationMode, hiFi);
+        }}
+        onApplyMix={handleApplyFiveStemMix}
+        onDownloadStemWav={handleDownloadSingleStem}
+        monoFallback={monoFallback}
+      />
     </div>
   );
 }

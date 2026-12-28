@@ -1,14 +1,18 @@
 import { RotateCcw } from "lucide-react";
+import { resolveLineStyle } from "../lib/canvasRenderer";
 import {
   HIGHLIGHT_PRESETS,
   LYRIC_FONTS,
   type BrandingSettings,
   type HighlightMode,
   type InspectorTabId,
+  type LyricLine,
+  type LyricStanza,
   type LyricStyle,
   type OverlayTextItem,
   type PositionPreset,
   type SelectedElementType,
+  type SingerRole,
   type SingerStylePreset,
 } from "../types/karaoke";
 
@@ -19,6 +23,11 @@ interface PropertiesInspectorProps {
   style: LyricStyle;
   onStyleChange: (patch: Partial<LyricStyle>) => void;
   onSingerPresetChange: (role: "male" | "female" | "duet", patch: Partial<SingerStylePreset>) => void;
+  selectedLineContext?: { stanza: LyricStanza; line: LyricLine } | null;
+  onUpdateLineStyle?: (
+    lineId: string,
+    patch: Partial<Pick<LyricLine, "singerRole" | "activeColor" | "inactiveColor" | "fontFamily">>
+  ) => void;
   branding: BrandingSettings;
   onBrandingChange: (patch: Partial<BrandingSettings>) => void;
   selectedOverlay: OverlayTextItem | null;
@@ -51,6 +60,8 @@ export function PropertiesInspector({
   style,
   onStyleChange,
   onSingerPresetChange,
+  selectedLineContext,
+  onUpdateLineStyle,
   branding,
   onBrandingChange,
   selectedOverlay,
@@ -240,6 +251,112 @@ export function PropertiesInspector({
           </div>
         ) : activeTab === "style" ? (
           <>
+            {/* Selected Line Singer (Per-line override inside its stanza) */}
+            {selectedLineContext && onUpdateLineStyle && (() => {
+              const { stanza, line } = selectedLineContext;
+              const resolved = resolveLineStyle(stanza, line, style);
+              const effectiveRole: SingerRole = line.singerRole ?? stanza.singerRole ?? "duet";
+              const hasOverride = Boolean(
+                line.singerRole || line.activeColor || line.inactiveColor || line.fontFamily
+              );
+              const opts = [
+                { id: "male" as const, label: "Male", color: style.singerPresets.male.activeColor },
+                { id: "female" as const, label: "Female", color: style.singerPresets.female.activeColor },
+                { id: "duet" as const, label: "Together", color: style.singerPresets.duet.activeColor },
+              ];
+              return (
+                <div
+                  className="p-2.5 rounded-md bg-[#222632] border border-[#303442] space-y-2"
+                  style={{ borderLeftColor: resolved.activeColor, borderLeftWidth: 3 }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[#A1A1AA]">
+                        Selected Line Singer
+                      </div>
+                      <div className="text-[11px] text-[#F8FAFC] truncate">
+                        {line.text || "Untitled line"}
+                      </div>
+                      <div className="text-[9px] text-[#A1A1AA] truncate">
+                        In {stanza.label} · {hasOverride ? "Line override" : "Matches stanza"}
+                      </div>
+                    </div>
+                    {hasOverride && (
+                      <button
+                        type="button"
+                        title="Reset line to match stanza"
+                        onClick={() =>
+                          onUpdateLineStyle(line.id, {
+                            singerRole: undefined,
+                            activeColor: undefined,
+                            inactiveColor: undefined,
+                            fontFamily: undefined,
+                          })
+                        }
+                        className="shrink-0 h-5 px-1.5 rounded bg-[#191C25] border border-[#303442] text-[9px] text-[#A1A1AA] hover:text-[#F8FAFC] flex items-center gap-1 cursor-pointer"
+                      >
+                        <RotateCcw className="w-2.5 h-2.5" />
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {opts.map((opt) => {
+                      const active = effectiveRole === opt.id && !line.activeColor;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          title={`Mark only this line as ${opt.label}`}
+                          onClick={() =>
+                            onUpdateLineStyle(line.id, {
+                              singerRole: opt.id,
+                              activeColor: undefined,
+                              inactiveColor: undefined,
+                              fontFamily: undefined,
+                            })
+                          }
+                          style={
+                            active
+                              ? {
+                                  borderColor: opt.color,
+                                  backgroundColor: `${opt.color}24`,
+                                  color: "#F8FAFC",
+                                }
+                              : undefined
+                          }
+                          className={`flex-1 h-6 rounded border text-[10px] font-medium flex items-center justify-center gap-1 cursor-pointer ${
+                            active
+                              ? ""
+                              : "bg-[#191C25] border-[#303442] text-[#A1A1AA] hover:text-[#F8FAFC]"
+                          }`}
+                        >
+                          <span
+                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                            style={{ backgroundColor: opt.color }}
+                          />
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                    <input
+                      type="color"
+                      title="Custom color for only this line"
+                      aria-label="Selected line custom color"
+                      value={resolved.activeColor}
+                      onChange={(e) =>
+                        onUpdateLineStyle(line.id, {
+                          singerRole: "custom",
+                          activeColor: e.target.value,
+                        })
+                      }
+                      className="w-6 h-6 rounded cursor-pointer border-0 bg-transparent p-0 shrink-0"
+                    />
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* Typography */}
             <div className="space-y-2">
               <div className="text-[10px] font-semibold uppercase tracking-wider text-[#A1A1AA]">
@@ -353,7 +470,7 @@ export function PropertiesInspector({
             {/* Singer Roles (Preserved Feature!) */}
             <div className="pt-2 border-t border-[#303442] space-y-2">
               <div className="text-[10px] font-semibold uppercase tracking-wider text-[#A1A1AA]">
-                Singer Role Styles
+                Global Singer Colors & Fonts
               </div>
               {(["male", "female", "duet"] as const).map((role) => {
                 const preset = style.singerPresets[role];
@@ -571,9 +688,9 @@ export function PropertiesInspector({
                 Speed ({style.animationDurationMs} ms)
                 <input
                   type="range"
-                  min={200}
-                  max={1000}
-                  step={40}
+                  min={300}
+                  max={2400}
+                  step={50}
                   value={style.animationDurationMs}
                   onChange={(e) => onStyleChange({ animationDurationMs: Number(e.target.value) })}
                   className="w-full mt-1"

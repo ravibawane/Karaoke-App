@@ -20,6 +20,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { resolveLineStyle } from "../lib/canvasRenderer";
 import {
   flattenLines,
   formatMs,
@@ -30,8 +31,11 @@ import {
 } from "../lib/timeFormat";
 import {
   PLAYBACK_SPEED_OPTIONS,
+  type LyricLine,
   type LyricStanza,
+  type LyricStyle,
   type ManualSyncGranularity,
+  type SingerRole,
   type SyncMode,
   type SyncStatus,
 } from "../types/karaoke";
@@ -75,6 +79,11 @@ interface ManualSyncWorkspaceProps {
   onUpdateLineText: (lineId: string, text: string) => void;
   onUpdateLineTiming: (lineId: string, startMs: number, endMs: number, status?: SyncStatus) => void;
   onUpdateWordTiming: (lineId: string, wordIdx: number, startMs: number, endMs: number) => void;
+  style?: LyricStyle;
+  onUpdateLineStyle?: (
+    lineId: string,
+    patch: Partial<Pick<LyricLine, "singerRole" | "activeColor" | "inactiveColor" | "fontFamily">>
+  ) => void;
   onNudgeSelected: (deltaMs: number) => void;
   onSetStartToPlayhead: () => void;
   onSetEndToPlayhead: () => void;
@@ -134,6 +143,13 @@ export function ManualSyncWorkspace(props: ManualSyncWorkspaceProps) {
   } | null>(null);
 
   const flatLines = useMemo(() => flattenLines(stanzas), [stanzas]);
+  const lineStanzaMap = useMemo(() => {
+    const map = new Map<string, LyricStanza>();
+    for (const s of stanzas) {
+      for (const l of s.lines) map.set(l.id, s);
+    }
+    return map;
+  }, [stanzas]);
   const selectedLine = useMemo(
     () => flatLines.find((l) => l.id === selectedLineId) ?? null,
     [flatLines, selectedLineId]
@@ -617,18 +633,34 @@ export function ManualSyncWorkspace(props: ManualSyncWorkspaceProps) {
                 const st = getLineSyncStatus(line);
                 if (st === "unsynced") return null;
                 const isSel = line.id === selectedLineId;
+                const pStanza = lineStanzaMap.get(line.id);
+                const singerCol =
+                  pStanza && props.style
+                    ? resolveLineStyle(pStanza, line, props.style).activeColor
+                    : null;
                 return (
                   <div key={line.id}>
                     <div
                       title={`Line start: ${line.text} (${formatMs(line.startMs)})`}
-                      style={{ left: msToPx(line.startMs) }}
+                      style={{
+                        left: msToPx(line.startMs),
+                        backgroundColor: singerCol || undefined,
+                      }}
                       onPointerDown={(e) => {
                         e.stopPropagation();
                         props.onSelectLine(line.id);
                         dragMarkerRef.current = { kind: "line_start", lineId: line.id };
                       }}
                       className={`absolute top-0 bottom-0 w-1 cursor-ew-resize ${
-                        isSel ? "bg-[#A78BFA] z-10" : st === "manual" ? "bg-[#34D399]/70" : "bg-[#8B5CF6]/60"
+                        singerCol
+                          ? isSel
+                            ? "z-10 opacity-100"
+                            : "opacity-80"
+                          : isSel
+                          ? "bg-[#A78BFA] z-10"
+                          : st === "manual"
+                          ? "bg-[#34D399]/70"
+                          : "bg-[#8B5CF6]/60"
                       }`}
                     />
                     {isSel && (
@@ -690,6 +722,13 @@ export function ManualSyncWorkspace(props: ManualSyncWorkspaceProps) {
                 const badge = STATUS_BADGE[status];
                 const issues = validationIssues.get(line.id);
                 const durMs = Math.max(0, line.endMs - line.startMs);
+                const parentStanza = lineStanzaMap.get(line.id);
+                const resolvedSinger =
+                  parentStanza && props.style
+                    ? resolveLineStyle(parentStanza, line, props.style)
+                    : null;
+                const effectiveRole: SingerRole =
+                  line.singerRole ?? parentStanza?.singerRole ?? "duet";
 
                 return (
                   <div
@@ -699,6 +738,11 @@ export function ManualSyncWorkspace(props: ManualSyncWorkspaceProps) {
                       props.onSelectLine(line.id);
                       props.onSelectWordIndex(0);
                     }}
+                    style={
+                      resolvedSinger
+                        ? { borderLeftColor: resolvedSinger.activeColor, borderLeftWidth: 3 }
+                        : undefined
+                    }
                     className={`px-3 py-1.5 transition-colors cursor-pointer ${
                       isSel ? "bg-[#8B5CF6]/15" : "hover:bg-[#222632]/70"
                     }`}
@@ -713,6 +757,53 @@ export function ManualSyncWorkspace(props: ManualSyncWorkspaceProps) {
                         onChange={(e) => props.onUpdateLineText(line.id, e.target.value)}
                         className="flex-1 min-w-0 bg-transparent text-[#F8FAFC] focus:outline-none focus:bg-[#222632] rounded px-1"
                       />
+                      {props.style && props.onUpdateLineStyle && (
+                        <div
+                          className="flex items-center gap-0.5 shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {(
+                            [
+                              { id: "male" as const, short: "M", label: "Male", color: props.style.singerPresets.male.activeColor },
+                              { id: "female" as const, short: "F", label: "Female", color: props.style.singerPresets.female.activeColor },
+                              { id: "duet" as const, short: "T", label: "Together", color: props.style.singerPresets.duet.activeColor },
+                            ] as const
+                          ).map((opt) => {
+                            const active = effectiveRole === opt.id && !line.activeColor;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                title={`Mark only this line as ${opt.label}`}
+                                onClick={() =>
+                                  props.onUpdateLineStyle?.(line.id, {
+                                    singerRole: opt.id,
+                                    activeColor: undefined,
+                                    inactiveColor: undefined,
+                                    fontFamily: undefined,
+                                  })
+                                }
+                                style={
+                                  active
+                                    ? {
+                                        borderColor: opt.color,
+                                        backgroundColor: `${opt.color}28`,
+                                        color: "#F8FAFC",
+                                      }
+                                    : undefined
+                                }
+                                className={`w-5 h-5 rounded border text-[9px] font-bold flex items-center justify-center cursor-pointer ${
+                                  active
+                                    ? ""
+                                    : "bg-[#222632] border-[#303442] text-[#A1A1AA] hover:text-[#F8FAFC]"
+                                }`}
+                              >
+                                {opt.short}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                       <input
                         type="number"
                         step={50}

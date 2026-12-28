@@ -1,4 +1,4 @@
-import type { LyricStanza, SeparationMode } from "../types/karaoke";
+import type { FiveStemMixerState, LyricStanza, SeparationMode, StemId } from "../types/karaoke";
 import { buildWordsForLine, uid } from "./timeFormat";
 
 /**
@@ -87,7 +87,22 @@ export async function separateAudioStems(
 
   const srcL = source.getChannelData(0);
   const srcR = source.numberOfChannels > 1 ? source.getChannelData(1) : srcL;
-  const isMono = source.numberOfChannels < 2;
+  // Detect true mono OR dual-mono stereo files (identical L and R channels)
+  let isMono = source.numberOfChannels < 2;
+  if (!isMono) {
+    let midSq = 0;
+    let sideSq = 0;
+    const stride = Math.max(1, Math.floor(length / 40000));
+    for (let i = 0; i < length; i += stride) {
+      const m = 0.5 * (srcL[i] + srcR[i]);
+      const s = 0.5 * (srcL[i] - srcR[i]);
+      midSq += m * m;
+      sideSq += s * s;
+    }
+    if (midSq > 1e-7 && Math.sqrt(sideSq / midSq) < 0.025) {
+      isMono = true;
+    }
+  }
 
   const instL = instrumental.getChannelData(0);
   const instR = instrumental.getChannelData(1);
@@ -97,64 +112,12 @@ export async function separateAudioStems(
   if (mode === "original") {
     instL.set(srcL);
     instR.set(srcR);
-    // Vocal residual is silent in original mode; Guide Vocal slider crossfades cleanly
     onProgress?.(100, "Original mix ready");
     return { instrumental, vocalGuide, mode, monoFallback: isMono };
   }
 
-  if (mode === "stereo_cancel" || mode === "acoustic_pocket") {
-    onProgress?.(15, "Filtering low-bass & high-air crossovers");
-    // Use Web Audio OfflineAudioContext Butterworth crossover filters to isolate vocal band (180Hz-4800Hz)
-    const lowHz = mode === "stereo_cancel" ? 175 : 260;
-    const highHz = mode === "stereo_cancel" ? 4800 : 3400;
-
-    // Render mid-band copy
-    const midCtx = new OfflineAudioContext(2, length, sampleRate);
-    const midSrc = midCtx.createBufferSource();
-    midSrc.buffer = source;
-    const hp = midCtx.createBiquadFilter();
-    hp.type = "highpass";
-    hp.frequency.value = lowHz;
-    hp.Q.value = 0.707;
-    const lp = midCtx.createBiquadFilter();
-    lp.type = "lowpass";
-    lp.frequency.value = highHz;
-    lp.Q.value = 0.707;
-    midSrc.connect(hp);
-    hp.connect(lp);
-    lp.connect(midCtx.destination);
-    midSrc.start();
-    const vocalBand = await midCtx.startRendering();
-
-    onProgress?.(60, mode === "stereo_cancel" ? "Cancelling centered vocal band" : "Carving acoustic vocal pocket");
-    const vbL = vocalBand.getChannelData(0);
-    const vbR = vocalBand.getChannelData(1);
-    const suppressAmount = mode === "stereo_cancel" ? (isMono ? 0.45 : 0.96) : isMono ? 0.35 : 0.56;
-
-    for (let i = 0; i < length; i++) {
-      // Mid component strictly inside the vocal frequency range
-      const midBand = 0.5 * (vbL[i] + vbR[i]);
-      const remove = midBand * suppressAmount;
-      const iL = srcL[i] - remove;
-      const iR = srcR[i] - remove;
-      instL[i] = iL;
-      instR[i] = iR;
-      vocL[i] = remove;
-      vocR[i] = remove;
-    }
-
-    // Subtle makeup gain on stereo difference so backing track never loses perceived punch
-    const gainBoost = mode === "stereo_cancel" ? 1.12 : 1.04;
-    for (let i = 0; i < length; i++) {
-      instL[i] = Math.max(-0.99, Math.min(0.99, instL[i] * gainBoost));
-      instR[i] = Math.max(-0.99, Math.min(0.99, instR[i] * gainBoost));
-    }
-
-    onProgress?.(100, "Separation complete");
-    return { instrumental, vocalGuide, mode, monoFallback: isMono };
-  }
-
-  // Spectral STFT soft-mask separation (adaptive_spectral & deep_karaoke)
+  // Zero-phase STFT Mid-Side & spectral soft-mask separation for ALL removal modes
+  // Eliminates Butterworth phase-shift artifacts and keeps instrumental + vocalGuide = original.
   const fftSize = 2048;
   const hopSize = 512; // 75% overlap
   const halfBins = fftSize / 2;
@@ -169,13 +132,62 @@ export async function separateAudioStems(
   const rImag = new Float32Array(fftSize);
   const normBuf = new Float32Array(length);
 
-  const isDeep = mode === "deep_karaoke";
   const freqPerBin = sampleRate / fftSize;
-  const lowCutHz = isDeep ? 155 : 195;
-  const highCutHz = isDeep ? 7600 : 5800;
-  const centerPower = isDeep ? 2.6 : 1.9;
-  const floorGain = isDeep ? 0.04 : 0.14;
-  const panThreshold = isDeep ? 0.28 : 0.18;
+
+  // Mode tuning: strong, real-world vocal suppression while protecting bass & wide instruments
+  const cfg =
+    mode === "deep_karaoke"
+      ? {
+          lowCutHz: 145,
+          highCutHz: 8500,
+          lowTaperHz: 55,
+          highTaperHz: 900,
+          lowCenter: 0.28,
+          highCenter: 0.52,
+          midFloor: 0.012, // ~ -38 dB center vocal suppression
+          reverbDuckFloor: 0.68, // gently tames centered vocal reverb bleed
+          monoDip: 0.84, // ~ -16 dB formant reduction when mono/dual-mono
+          label: "Applying deep vocal suppression",
+        }
+      : mode === "stereo_cancel"
+      ? {
+          lowCutHz: 160,
+          highCutHz: 6800,
+          lowTaperHz: 50,
+          highTaperHz: 650,
+          lowCenter: 0.0,
+          highCenter: 0.01,
+          midFloor: 0.018, // ~ -35 dB zero-phase Mid-Side center cancel
+          reverbDuckFloor: 1.0,
+          monoDip: 0.72,
+          label: "Cancelling centered vocals (Mid-Side)",
+        }
+      : mode === "acoustic_pocket"
+      ? {
+          lowCutHz: 230,
+          highCutHz: 4400,
+          lowTaperHz: 90,
+          highTaperHz: 700,
+          lowCenter: 0.40,
+          highCenter: 0.70,
+          midFloor: 0.14, // ~ -17 dB gentle pocket
+          reverbDuckFloor: 1.0,
+          monoDip: 0.55,
+          label: "Carving acoustic vocal pocket",
+        }
+      : {
+          // adaptive_spectral (default)
+          lowCutHz: 165,
+          highCutHz: 7200,
+          lowTaperHz: 65,
+          highTaperHz: 800,
+          lowCenter: 0.30,
+          highCenter: 0.58,
+          midFloor: 0.028, // ~ -31 dB center vocal suppression
+          reverbDuckFloor: 0.86,
+          monoDip: 0.72,
+          label: "Separating vocals from backing track",
+        };
 
   const totalFrames = Math.ceil(length / hopSize);
   const chunkFrames = 140; // yield to UI thread regularly
@@ -205,9 +217,8 @@ export async function separateAudioStems(
 
     for (let k = 0; k <= halfBins; k++) {
       const freq = k * freqPerBin;
-      let instWeight = 1.0;
 
-      if (freq >= lowCutHz && freq <= highCutHz) {
+      if (freq >= cfg.lowCutHz && freq <= cfg.highCutHz) {
         const lr = lReal[k];
         const li = lImag[k];
         const rr = rReal[k];
@@ -218,43 +229,63 @@ export async function separateAudioStems(
         const sideR = 0.5 * (lr - rr);
         const sideI = 0.5 * (li - ri);
 
-        const midMag = Math.hypot(midR, midI);
-        const sideMag = Math.hypot(sideR, sideI);
-        const sumMag = midMag + sideMag + 1e-8;
-
-        // Centered vocal dominance ratio in [0..1]
-        const centerRatio = isMono
-          ? freq >= 240 && freq <= 3400
-            ? 0.72
-            : 0.2
-          : midMag / sumMag;
-
-        // Taper smoothly near low & high crossover boundaries to protect kick/bass and hi-hat air
+        // Smooth boundary taper to keep kick/bass punch and cymbal air intact
         let bandWeight = 1.0;
-        if (freq < lowCutHz + 90) {
-          bandWeight = (freq - lowCutHz) / 90;
-        } else if (freq > highCutHz - 700) {
-          bandWeight = (highCutHz - freq) / 700;
+        if (freq < cfg.lowCutHz + cfg.lowTaperHz) {
+          bandWeight = (freq - cfg.lowCutHz) / cfg.lowTaperHz;
+        } else if (freq > cfg.highCutHz - cfg.highTaperHz) {
+          bandWeight = (cfg.highCutHz - freq) / cfg.highTaperHz;
         }
         bandWeight = Math.max(0, Math.min(1, bandWeight));
 
-        // Vocal presence bell peaks across core speech/singing formants (320Hz - 3.6kHz)
-        const formantBoost =
-          freq >= 320 && freq <= 3600 ? 1.0 : freq < 320 ? 0.78 : 0.65;
+        let midWeight = 1.0;
+        let sideWeight = 1.0;
 
-        const excessCenter = Math.max(0, (centerRatio - (0.5 - panThreshold)) / (0.5 + panThreshold));
-        const vocalProb = Math.min(1, Math.pow(excessCenter, centerPower * 0.65) * bandWeight * formantBoost);
+        if (isMono) {
+          // Mono / dual-mono fallback: carve core vocal formant band cleanly
+          const formant =
+            freq >= 260 && freq <= 3800
+              ? 1.0
+              : freq < 260
+              ? Math.max(0, (freq - cfg.lowCutHz) / Math.max(1, 260 - cfg.lowCutHz))
+              : Math.max(0.25, 1 - (freq - 3800) / Math.max(1, cfg.highCutHz - 3800));
+          midWeight = Math.max(cfg.midFloor, 1 - cfg.monoDip * bandWeight * formant);
+        } else if (mode === "stereo_cancel") {
+          // True zero-phase Mid-Side cancellation: remove mid cleanly inside vocal band, keep 100% side
+          midWeight = 1 - bandWeight * (1 - cfg.midFloor);
+        } else {
+          const midMag = Math.hypot(midR, midI);
+          const sideMag = Math.hypot(sideR, sideI);
+          const centerRatio = midMag / (midMag + sideMag + 1e-8);
 
-        // Preserve side signal completely; only attenuate the vocal-like mid energy!
-        instWeight = Math.max(floorGain, 1 - vocalProb * (isDeep ? 0.98 : 0.88));
+          // Linear/concave ramp reaches full vocal suppression by highCenter (e.g. 0.52-0.58)
+          // so real-world pop mixes with stereo instruments + reverb get genuinely clean removal.
+          const span = Math.max(0.01, cfg.highCenter - cfg.lowCenter);
+          const t = Math.max(0, Math.min(1, (centerRatio - cfg.lowCenter) / span));
+          const smoothT = t * t * (3 - 2 * t); // smoothstep
 
-        // Reconstruct kept instrumental bin as: Side + (Mid * instWeight)
-        const keptMidR = midR * instWeight;
-        const keptMidI = midI * instWeight;
-        lReal[k] = keptMidR + sideR;
-        lImag[k] = keptMidI + sideI;
-        rReal[k] = keptMidR - sideR;
-        rImag[k] = keptMidI - sideI;
+          // Emphasize core singing formant presence (260Hz - 4.2kHz)
+          const formantWeight = freq >= 260 && freq <= 4200 ? 1.0 : 0.85;
+          const vocalProb = Math.min(1, smoothT * bandWeight * formantWeight);
+
+          midWeight = Math.max(cfg.midFloor, 1 - vocalProb * (1 - cfg.midFloor));
+
+          // Optional light side-reverb ducking only in strongly centered core vocal formants
+          if (cfg.reverbDuckFloor < 1.0 && freq >= 400 && freq <= 4000 && centerRatio > 0.62) {
+            const revT = Math.min(1, (centerRatio - 0.62) / 0.25) * bandWeight;
+            sideWeight = 1 - revT * (1 - cfg.reverbDuckFloor);
+          }
+        }
+
+        const keptMidR = midR * midWeight;
+        const keptMidI = midI * midWeight;
+        const keptSideR = sideR * sideWeight;
+        const keptSideI = sideI * sideWeight;
+
+        lReal[k] = keptMidR + keptSideR;
+        lImag[k] = keptMidI + keptSideI;
+        rReal[k] = keptMidR - keptSideR;
+        rImag[k] = keptMidI - keptSideI;
 
         if (k > 0 && k < halfBins) {
           const mirror = fftSize - k;
@@ -280,7 +311,7 @@ export async function separateAudioStems(
 
     if (frameIdx % chunkFrames === 0) {
       const pct = Math.min(94, Math.round(5 + (frameIdx / totalFrames) * 89));
-      onProgress?.(pct, isDeep ? "Applying deep vocal suppression" : "Separating vocals from backing track");
+      onProgress?.(pct, cfg.label);
       await new Promise((r) => setTimeout(r, 0));
     }
   }
@@ -308,6 +339,7 @@ export function computeWaveformPeaks(buffer: AudioBuffer, buckets = 1600): Float
   const total = ch0.length;
   const blockSize = Math.max(1, Math.floor(total / buckets));
   const peaks = new Float32Array(buckets);
+  let globalMax = 0.001;
 
   for (let b = 0; b < buckets; b++) {
     const start = b * blockSize;
@@ -319,6 +351,11 @@ export function computeWaveformPeaks(buffer: AudioBuffer, buckets = 1600): Float
       if (v > maxVal) maxVal = v;
     }
     peaks[b] = maxVal;
+    if (maxVal > globalMax) globalMax = maxVal;
+  }
+
+  for (let b = 0; b < buckets; b++) {
+    peaks[b] = Math.min(1, peaks[b] / globalMax);
   }
   return peaks;
 }
@@ -622,4 +659,420 @@ export async function createDemoProject(): Promise<{
     audioBuffer,
     stanzas,
   };
+}
+
+export interface FiveStemBuffers {
+  leadVocals: AudioBuffer;
+  backingVocals: AudioBuffer;
+  bass: AudioBuffer;
+  drums: AudioBuffer;
+  other: AudioBuffer;
+  monoFallback: boolean;
+  hiFi: boolean;
+  mode: SeparationMode;
+}
+
+/**
+ * Separates a stereo AudioBuffer into 5 coherent stems using a single-pass zero-phase STFT:
+ *  - Lead Vocals (tight center-panned dry harmonic energy in vocal formant band)
+ *  - Backing Vocals (wider/softer vocal harmonies & mid-band reverb bleed)
+ *  - Bass (smooth low-frequency crossover below ~195 Hz)
+ *  - Drums (spectral-flux / transient percussive energy across full spectrum)
+ *  - Other (remaining melodic stereo instruments, synths, guitars, keys, high air)
+ *
+ * Guarantees sum coherence: leadVocals + backingVocals + bass + drums + other ≈ source.
+ */
+export async function separateFiveStems(
+  source: AudioBuffer,
+  mode: SeparationMode,
+  hiFi = false,
+  onProgress?: (percent: number, stage: string) => void
+): Promise<FiveStemBuffers> {
+  const sampleRate = source.sampleRate;
+  const length = source.length;
+  const outCtx = new OfflineAudioContext(2, length, sampleRate);
+
+  const leadVocals = outCtx.createBuffer(2, length, sampleRate);
+  const backingVocals = outCtx.createBuffer(2, length, sampleRate);
+  const bass = outCtx.createBuffer(2, length, sampleRate);
+  const drums = outCtx.createBuffer(2, length, sampleRate);
+  const other = outCtx.createBuffer(2, length, sampleRate);
+
+  const srcL = source.getChannelData(0);
+  const srcR = source.numberOfChannels > 1 ? source.getChannelData(1) : srcL;
+
+  // Detect mono / dual-mono
+  let isMono = source.numberOfChannels < 2;
+  if (!isMono) {
+    let midSq = 0;
+    let sideSq = 0;
+    const stride = Math.max(1, Math.floor(length / 40000));
+    for (let i = 0; i < length; i += stride) {
+      const m = 0.5 * (srcL[i] + srcR[i]);
+      const s = 0.5 * (srcL[i] - srcR[i]);
+      midSq += m * m;
+      sideSq += s * s;
+    }
+    if (midSq > 1e-7 && Math.sqrt(sideSq / midSq) < 0.025) {
+      isMono = true;
+    }
+  }
+
+  const leadL = leadVocals.getChannelData(0);
+  const leadR = leadVocals.getChannelData(1);
+  const backL = backingVocals.getChannelData(0);
+  const backR = backingVocals.getChannelData(1);
+  const bassL = bass.getChannelData(0);
+  const bassR = bass.getChannelData(1);
+  const drumL = drums.getChannelData(0);
+  const drumR = drums.getChannelData(1);
+  const othL = other.getChannelData(0);
+  const othR = other.getChannelData(1);
+
+  const fftSize = hiFi ? 4096 : 2048;
+  const hopSize = fftSize / 4; // 75% overlap
+  const halfBins = fftSize / 2;
+  const freqPerBin = sampleRate / fftSize;
+
+  const win = new Float32Array(fftSize);
+  for (let i = 0; i < fftSize; i++) {
+    win[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (fftSize - 1)));
+  }
+
+  const lReal = new Float32Array(fftSize);
+  const lImag = new Float32Array(fftSize);
+  const rReal = new Float32Array(fftSize);
+  const rImag = new Float32Array(fftSize);
+
+  const stemBufs: Record<"lead" | "back" | "bass" | "drum" | "oth", [Float32Array, Float32Array]> = {
+    lead: [new Float32Array(fftSize), new Float32Array(fftSize)],
+    back: [new Float32Array(fftSize), new Float32Array(fftSize)],
+    bass: [new Float32Array(fftSize), new Float32Array(fftSize)],
+    drum: [new Float32Array(fftSize), new Float32Array(fftSize)],
+    oth: [new Float32Array(fftSize), new Float32Array(fftSize)],
+  };
+
+  const prevMag = new Float32Array(halfBins + 1);
+  const normBuf = new Float32Array(length);
+
+  // Tune aggressiveness per selected Vocal Removal Mode
+  const leadCenterLow =
+    mode === "deep_karaoke" ? 0.38 : mode === "stereo_cancel" ? 0.25 : mode === "acoustic_pocket" ? 0.52 : 0.44;
+  const leadCenterHigh =
+    mode === "deep_karaoke" ? 0.62 : mode === "stereo_cancel" ? 0.5 : mode === "acoustic_pocket" ? 0.78 : 0.68;
+
+  const totalFrames = Math.ceil(length / hopSize);
+  const chunkFrames = hiFi ? 60 : 120;
+
+  onProgress?.(4, hiFi ? "Running Hi-Fi 5-stem spectral separation" : "Separating 5 stems");
+
+  for (let frameIdx = 0; frameIdx < totalFrames; frameIdx++) {
+    const start = frameIdx * hopSize;
+    if (start >= length) break;
+
+    for (let i = 0; i < fftSize; i++) {
+      const idx = start + i;
+      const w = win[i];
+      if (idx < length) {
+        lReal[i] = srcL[idx] * w;
+        rReal[i] = srcR[idx] * w;
+      } else {
+        lReal[i] = 0;
+        rReal[i] = 0;
+      }
+      lImag[i] = 0;
+      rImag[i] = 0;
+    }
+
+    fft(lReal, lImag, false);
+    fft(rReal, rImag, false);
+
+    // Zero imaginary & real arrays for each stem spectrum
+    const sLeadLR = new Float32Array(fftSize);
+    const sLeadLI = new Float32Array(fftSize);
+    const sLeadRR = new Float32Array(fftSize);
+    const sLeadRI = new Float32Array(fftSize);
+
+    const sBackLR = new Float32Array(fftSize);
+    const sBackLI = new Float32Array(fftSize);
+    const sBackRR = new Float32Array(fftSize);
+    const sBackRI = new Float32Array(fftSize);
+
+    const sBassLR = new Float32Array(fftSize);
+    const sBassLI = new Float32Array(fftSize);
+    const sBassRR = new Float32Array(fftSize);
+    const sBassRI = new Float32Array(fftSize);
+
+    const sDrumLR = new Float32Array(fftSize);
+    const sDrumLI = new Float32Array(fftSize);
+    const sDrumRR = new Float32Array(fftSize);
+    const sDrumRI = new Float32Array(fftSize);
+
+    const sOthLR = new Float32Array(fftSize);
+    const sOthLI = new Float32Array(fftSize);
+    const sOthRR = new Float32Array(fftSize);
+    const sOthRI = new Float32Array(fftSize);
+
+    for (let k = 0; k <= halfBins; k++) {
+      const freq = k * freqPerBin;
+      const lr = lReal[k];
+      const li = lImag[k];
+      const rr = rReal[k];
+      const ri = rImag[k];
+
+      const midR = 0.5 * (lr + rr);
+      const midI = 0.5 * (li + ri);
+      const sideR = 0.5 * (lr - rr);
+      const sideI = 0.5 * (li - ri);
+
+      const midMag = Math.hypot(midR, midI);
+      const sideMag = Math.hypot(sideR, sideI);
+      const totalMag = midMag + sideMag + 1e-8;
+      const centerRatio = isMono ? 0.85 : midMag / totalMag;
+
+      // 1. Bass weight (smooth cosine rolloff 130 Hz .. 230 Hz)
+      let wBass = 0;
+      if (freq <= 130) wBass = 1;
+      else if (freq < 230) wBass = 0.5 * (1 + Math.cos(((freq - 130) / 100) * Math.PI));
+
+      // 2. Percussive / drum transient mask via temporal flux
+      const pMag = prevMag[k];
+      const flux = Math.max(0, totalMag - pMag * 1.12);
+      const percussiveRatio = flux / (totalMag + 1e-7);
+      prevMag[k] = pMag * 0.65 + totalMag * 0.35;
+
+      let drumBand = 1;
+      if (freq > 450 && freq < 2800) drumBand = 0.55; // spare core vocal sustain
+      else if (freq <= 130) drumBand = 0.48; // keep sub bass in Bass stem
+      const wDrumRaw = Math.min(0.88, Math.max(0, (percussiveRatio - 0.14) * 2.15) * drumBand);
+      const wDrum = (1 - wBass * 0.6) * wDrumRaw;
+
+      // 3. Remaining non-bass, non-drum headroom for Vocals vs Other
+      const rem = Math.max(0, 1 - wBass - wDrum);
+
+      let vocBand = 0;
+      if (freq >= 160 && freq <= 7600) {
+        if (freq < 260) vocBand = (freq - 160) / 100;
+        else if (freq > 5800) vocBand = (7600 - freq) / 1800;
+        else vocBand = 1;
+      }
+
+      let wLead = 0;
+      let wBack = 0;
+      if (rem > 0.001 && vocBand > 0.001) {
+        const cNorm = Math.max(0, Math.min(1, (centerRatio - leadCenterLow) / Math.max(0.05, leadCenterHigh - leadCenterLow)));
+        const coreFormant = freq >= 240 && freq <= 4400 ? 1.0 : 0.62;
+        if (isMono) {
+          wLead = rem * vocBand * coreFormant * 0.58;
+          wBack = rem * vocBand * (1 - coreFormant * 0.55) * 0.36;
+        } else if (mode === "stereo_cancel") {
+          wLead = rem * vocBand * Math.min(1, cNorm * 1.15);
+          wBack = rem * vocBand * Math.max(0, 0.45 * (1 - cNorm));
+        } else {
+          wLead = rem * vocBand * coreFormant * (cNorm * cNorm);
+          // Backing vocals capture secondary vocal presence & stereo mid-band harmonies
+          const backCenter = Math.max(0, Math.min(1, (centerRatio - 0.24) / 0.35));
+          wBack = rem * vocBand * 0.42 * backCenter * (1 - cNorm * 0.65);
+        }
+      }
+
+      const wOther = Math.max(0, rem - wLead - wBack);
+
+      // Build stereo spectra (Lead stays focused center; Backing & Other preserve stereo width)
+      const leadSideLeak = isMono ? 0 : 0.08;
+      const fillBin = (idx: number, sign: number) => {
+        const mr = midR;
+        const mi = midI * sign;
+        const sr = sideR;
+        const si = sideI * sign;
+
+        sBassLR[idx] = (mr + sr) * wBass;
+        sBassLI[idx] = (mi + si) * wBass;
+        sBassRR[idx] = (mr - sr) * wBass;
+        sBassRI[idx] = (mi - si) * wBass;
+
+        sDrumLR[idx] = (mr + sr) * wDrum;
+        sDrumLI[idx] = (mi + si) * wDrum;
+        sDrumRR[idx] = (mr - sr) * wDrum;
+        sDrumRI[idx] = (mi - si) * wDrum;
+
+        sLeadLR[idx] = mr * wLead + sr * wLead * leadSideLeak;
+        sLeadLI[idx] = mi * wLead + si * wLead * leadSideLeak;
+        sLeadRR[idx] = mr * wLead - sr * wLead * leadSideLeak;
+        sLeadRI[idx] = mi * wLead - si * wLead * leadSideLeak;
+
+        const backMid = mr * wBack;
+        const backMidI = mi * wBack;
+        const backSide = sr * (wBack * 0.9 + wLead * (1 - leadSideLeak) * 0.25);
+        const backSideI = si * (wBack * 0.9 + wLead * (1 - leadSideLeak) * 0.25);
+        sBackLR[idx] = backMid + backSide;
+        sBackLI[idx] = backMidI + backSideI;
+        sBackRR[idx] = backMid - backSide;
+        sBackRI[idx] = backMidI - backSideI;
+
+        sOthLR[idx] = (mr + sr) * wOther + sr * wLead * 0.72 * (1 - leadSideLeak);
+        sOthLI[idx] = (mi + si) * wOther + si * wLead * 0.72 * (1 - leadSideLeak);
+        sOthRR[idx] = (mr - sr) * wOther - sr * wLead * 0.72 * (1 - leadSideLeak);
+        sOthRI[idx] = (mi - si) * wOther - si * wLead * 0.72 * (1 - leadSideLeak);
+      };
+
+      fillBin(k, 1);
+      if (k > 0 && k < halfBins) {
+        fillBin(fftSize - k, -1);
+      }
+    }
+
+    const iFFTStem = (
+      lr: Float32Array,
+      li: Float32Array,
+      rr: Float32Array,
+      ri: Float32Array,
+      dstL: Float32Array,
+      dstR: Float32Array
+    ) => {
+      fft(lr, li, true);
+      fft(rr, ri, true);
+      for (let i = 0; i < fftSize; i++) {
+        const idx = start + i;
+        if (idx >= length) break;
+        const w = win[i];
+        dstL[idx] += lr[i] * w;
+        dstR[idx] += rr[i] * w;
+      }
+    };
+
+    iFFTStem(sLeadLR, sLeadLI, sLeadRR, sLeadRI, leadL, leadR);
+    iFFTStem(sBackLR, sBackLI, sBackRR, sBackRI, backL, backR);
+    iFFTStem(sBassLR, sBassLI, sBassRR, sBassRI, bassL, bassR);
+    iFFTStem(sDrumLR, sDrumLI, sDrumRR, sDrumRI, drumL, drumR);
+    iFFTStem(sOthLR, sOthLI, sOthRR, sOthRI, othL, othR);
+
+    for (let i = 0; i < fftSize; i++) {
+      const idx = start + i;
+      if (idx >= length) break;
+      normBuf[idx] += win[i] * win[i];
+    }
+
+    if (frameIdx % chunkFrames === 0) {
+      const pct = Math.min(96, Math.round(6 + (frameIdx / Math.max(1, totalFrames)) * 90));
+      onProgress?.(pct, hiFi ? "Separating Hi-Fi stems (Lead / Backing / Bass / Drums / Other)" : "Separating 5 stems");
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+
+  // Silence unused reference warning cleanly
+  void stemBufs;
+
+  // Normalize overlap-add windows cleanly
+  for (let i = 0; i < length; i++) {
+    const inv = normBuf[i] > 1e-4 ? 1 / normBuf[i] : 1;
+    leadL[i] *= inv;
+    leadR[i] *= inv;
+    backL[i] *= inv;
+    backR[i] *= inv;
+    bassL[i] *= inv;
+    bassR[i] *= inv;
+    drumL[i] *= inv;
+    drumR[i] *= inv;
+    othL[i] *= inv;
+    othR[i] *= inv;
+  }
+
+  onProgress?.(100, "5 stems ready");
+  return { leadVocals, backingVocals, bass, drums, other, monoFallback: isMono, hiFi, mode };
+}
+
+function panGains(pan: number): [number, number] {
+  const clamped = Math.max(-1, Math.min(1, pan || 0));
+  const angle = ((clamped + 1) * Math.PI) / 4; // 0..pi/2
+  return [Math.cos(angle) * Math.SQRT2, Math.sin(angle) * Math.SQRT2];
+}
+
+/** Applies a gentle dynamic gate/de-reverb attenuation directly to vocal stem PCM */
+function applyDeReverbGate(l: number, r: number, env: number, peak: number): [number, number] {
+  const ratio = peak > 1e-4 ? env / peak : 1;
+  const g = ratio < 0.22 ? Math.max(0.28, ratio / 0.22) : 1.0;
+  return [l * g, r * g];
+}
+
+export function isStemAudible(id: StemId, state: FiveStemMixerState): boolean {
+  const allIds: StemId[] = ["leadVocals", "backingVocals", "bass", "drums", "other"];
+  const anySolo =
+    state.vocalsGroupSolo || allIds.some((sid) => state.stems[sid].solo);
+  const isVocal = id === "leadVocals" || id === "backingVocals";
+  const ch = state.stems[id];
+  if (ch.muted || (isVocal && state.vocalsGroupMuted)) return false;
+  if (anySolo) {
+    return ch.solo || (isVocal && state.vocalsGroupSolo);
+  }
+  return true;
+}
+
+/**
+ * Mixes the 5 separated stems back into the pair of buffers used by the Karaoke preview & exporter:
+ *  - vocalGuide: Lead Vocals + Backing Vocals (with user's levels/mutes/solos/pan/de-reverb)
+ *  - instrumental: Bass + Drums + Other (with user's levels/mutes/solos/pan)
+ */
+export function mixFiveStemsToKaraokeBuffers(
+  stems: FiveStemBuffers,
+  mixer: FiveStemMixerState
+): { instrumental: AudioBuffer; vocalGuide: AudioBuffer } {
+  const sr = stems.leadVocals.sampleRate;
+  const len = stems.leadVocals.length;
+  const ctx = new OfflineAudioContext(2, len, sr);
+  const instrumental = ctx.createBuffer(2, len, sr);
+  const vocalGuide = ctx.createBuffer(2, len, sr);
+
+  const instL = instrumental.getChannelData(0);
+  const instR = instrumental.getChannelData(1);
+  const vocL = vocalGuide.getChannelData(0);
+  const vocR = vocalGuide.getChannelData(1);
+
+  const addStem = (
+    buf: AudioBuffer,
+    id: StemId,
+    dstL: Float32Array,
+    dstR: Float32Array,
+    groupMult = 1
+  ) => {
+    if (!isStemAudible(id, mixer)) return;
+    const ch = mixer.stems[id];
+    const vol = Math.max(0, ch.volume * groupMult);
+    if (vol <= 0.001) return;
+    const [gL, gR] = panGains(ch.pan);
+    const sL = buf.getChannelData(0);
+    const sR = buf.numberOfChannels > 1 ? buf.getChannelData(1) : sL;
+    const useDeVerb = Boolean(ch.deReverb);
+
+    let env = 0;
+    let peak = 0;
+    for (let i = 0; i < len; i++) {
+      let l = sL[i];
+      let r = sR[i];
+      if (useDeVerb) {
+        const mag = Math.max(Math.abs(l), Math.abs(r));
+        env = mag > env ? env * 0.92 + mag * 0.08 : env * 0.9992 + mag * 0.0008;
+        peak = mag > peak ? mag : peak * 0.99992;
+        [l, r] = applyDeReverbGate(l, r, env, peak);
+      }
+      dstL[i] += l * vol * gL;
+      dstR[i] += r * vol * gR;
+    }
+  };
+
+  addStem(stems.leadVocals, "leadVocals", vocL, vocR, mixer.vocalsGroupVolume);
+  addStem(stems.backingVocals, "backingVocals", vocL, vocR, mixer.vocalsGroupVolume);
+  addStem(stems.bass, "bass", instL, instR, 1);
+  addStem(stems.drums, "drums", instL, instR, 1);
+  addStem(stems.other, "other", instL, instR, 1);
+
+  // Soft-limit safety so extreme boost combinations never clip
+  for (let i = 0; i < len; i++) {
+    instL[i] = Math.max(-0.99, Math.min(0.99, instL[i]));
+    instR[i] = Math.max(-0.99, Math.min(0.99, instR[i]));
+    vocL[i] = Math.max(-0.99, Math.min(0.99, vocL[i]));
+    vocR[i] = Math.max(-0.99, Math.min(0.99, vocR[i]));
+  }
+
+  return { instrumental, vocalGuide };
 }
