@@ -412,11 +412,11 @@ export function encodeWavBlob(buffer: AudioBuffer): Blob {
  */
 export async function encodeAiSyncWavBlob(
   buffer: AudioBuffer,
-  maxBytes = 3_000_000
+  maxBytes = 6_000_000
 ): Promise<Blob> {
   const durationSec = Math.max(0.5, buffer.duration);
   // Choose highest crisp sample rate that fits within maxBytes (2 bytes/sample mono)
-  const candidates = [16000, 12000, 8000, 6000];
+  const candidates = [16000, 12000, 10000, 8000, 6000];
   let targetRate = 6000;
   for (const rate of candidates) {
     if (durationSec * rate * 2 + 44 <= maxBytes) {

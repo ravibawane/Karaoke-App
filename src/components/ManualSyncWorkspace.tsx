@@ -76,6 +76,8 @@ interface ManualSyncWorkspaceProps {
   onTogglePlay: () => void;
   onSeekMs: (ms: number) => void;
   onStampCurrent: () => void;
+  onEndCurrentLine?: () => void;
+  onStepBackRetap?: () => void;
   onUpdateLineText: (lineId: string, text: string) => void;
   onUpdateLineTiming: (lineId: string, startMs: number, endMs: number, status?: SyncStatus) => void;
   onUpdateWordTiming: (lineId: string, wordIdx: number, startMs: number, endMs: number) => void;
@@ -92,6 +94,7 @@ interface ManualSyncWorkspaceProps {
   onResetAllTimestamps: () => void;
   onDeleteLine: (lineId: string) => void;
   onGlobalOffsetMs: (offsetMs: number) => void;
+  onOffsetFromSelectedMs?: (offsetMs: number) => void;
   onRunAiSync: (onlySelected?: boolean) => void;
   isAiSyncing: boolean;
   canUndo: boolean;
@@ -126,7 +129,7 @@ export function ManualSyncWorkspace(props: ManualSyncWorkspaceProps) {
     loopEndMs,
   } = props;
 
-  const [heightPx, setHeightPx] = useState(330);
+  const [heightPx, setHeightPx] = useState(370);
   const [zoom, setZoom] = useState(2.2);
   const [autoScroll, setAutoScroll] = useState(true);
   const [seekDraft, setSeekDraft] = useState("");
@@ -173,29 +176,49 @@ export function ManualSyncWorkspace(props: ManualSyncWorkspaceProps) {
   const msToPx = (ms: number) => (Math.max(0, Math.min(effectiveDuration, ms)) / effectiveDuration) * totalWidth;
   const pxToMs = (px: number) => Math.max(0, Math.min(effectiveDuration, Math.round((px / totalWidth) * effectiveDuration)));
 
+  const selectedIndex = useMemo(
+    () => flatLines.findIndex((l) => l.id === selectedLineId),
+    [flatLines, selectedLineId]
+  );
+  const nextCueLine =
+    selectedIndex >= 0 && selectedIndex + 1 < flatLines.length
+      ? flatLines[selectedIndex + 1]
+      : null;
+
+  const formatShortTime = (ms: number) => {
+    const safe = Math.max(0, ms);
+    const totalSec = safe / 1000;
+    const mins = Math.floor(totalSec / 60);
+    const secs = Math.floor(totalSec % 60);
+    const tenths = Math.floor((safe % 1000) / 100);
+    return `${mins}:${String(secs).padStart(2, "0")}.${tenths}`;
+  };
+
   // Draw real waveform generated strictly from uploaded AudioBuffer peaks
+  // (cap backing canvas width at 12000px so long songs never blank out at high zoom)
   useEffect(() => {
     const c = waveCanvasRef.current;
     if (!c) return;
-    c.width = totalWidth;
+    const drawWidth = Math.min(totalWidth, 12000);
+    c.width = drawWidth;
     c.height = 76;
     const ctx = c.getContext("2d");
     if (!ctx) return;
-    ctx.clearRect(0, 0, c.width, c.height);
+    ctx.clearRect(0, 0, drawWidth, c.height);
 
     ctx.fillStyle = "#0D0F15";
-    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.fillRect(0, 0, drawWidth, c.height);
 
     // Center hairline
     ctx.fillStyle = "#1F2430";
-    ctx.fillRect(0, c.height / 2, c.width, 1);
+    ctx.fillRect(0, c.height / 2, drawWidth, 1);
 
     if (!waveformPeaks || waveformPeaks.length === 0) return;
 
     const mid = c.height / 2;
-    const step = Math.max(1.5, totalWidth / waveformPeaks.length);
+    const step = Math.max(1.5, drawWidth / waveformPeaks.length);
     for (let i = 0; i < waveformPeaks.length; i++) {
-      const x = (i / waveformPeaks.length) * totalWidth;
+      const x = (i / waveformPeaks.length) * drawWidth;
       const amp = Math.max(1.5, waveformPeaks[i] * (c.height * 0.43));
       const ms = (i / waveformPeaks.length) * effectiveDuration;
       const inSelected =
@@ -707,6 +730,57 @@ export function ManualSyncWorkspace(props: ManualSyncWorkspaceProps) {
           </div>
         </div>
 
+        {/* Now Cueing Live Tap-to-Sync Strip */}
+        {flatLines.length > 0 && selectedLine && (
+          <div className="h-9 shrink-0 px-3 bg-[#171B26] border-b border-[#303442] flex items-center justify-between gap-2 text-[11px]">
+            <div className="min-w-0 flex-1 flex items-center gap-2">
+              <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-[#34D399]/15 text-[#34D399] border border-[#34D399]/40 shrink-0">
+                Line {Math.max(1, selectedIndex + 1)}
+              </span>
+              <span className="truncate font-semibold text-[#F8FAFC]">{selectedLine.text}</span>
+              {nextCueLine && (
+                <span className="hidden xl:inline truncate text-[10px] text-[#71717A] max-w-[220px]">
+                  Next: {nextCueLine.text}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1 shrink-0 text-[10px]">
+              {props.onStepBackRetap && (
+                <button
+                  type="button"
+                  disabled={!hasAudio}
+                  onClick={props.onStepBackRetap}
+                  title="Jump back to previous line & rewind 1.5s to re-tap (Z)"
+                  className="h-6 px-2 rounded bg-[#222632] hover:bg-[#292D3B] border border-[#303442] text-[#F8FAFC] disabled:opacity-40 cursor-pointer"
+                >
+                  ↺ Re-tap (Z)
+                </button>
+              )}
+              {props.onEndCurrentLine && (
+                <button
+                  type="button"
+                  disabled={!hasAudio}
+                  onClick={props.onEndCurrentLine}
+                  title="Mark where singing stops before an instrumental break (E)"
+                  className="h-6 px-2 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-medium disabled:opacity-40 cursor-pointer"
+                >
+                  End / Break (E)
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={!hasAudio}
+                onClick={props.onStampCurrent}
+                title="Stamp start time of current line at playhead and advance (Enter)"
+                className="h-6 px-2.5 rounded bg-[#8B5CF6] hover:bg-[#7C3AED] text-white font-semibold disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+              >
+                <Check className="w-3 h-3" />
+                Stamp {formatShortTime(currentTimeMs)} (Enter)
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Lower Split: Lyrics Rows + Precision Timing Bar */}
         <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
           {/* Scrollable Lyric Sync Rows */}
@@ -804,6 +878,9 @@ export function ManualSyncWorkspace(props: ManualSyncWorkspaceProps) {
                           })}
                         </div>
                       )}
+                      <span className="hidden md:inline font-mono text-[9px] text-[#34D399]/90 shrink-0 tabular-nums">
+                        {formatShortTime(line.startMs)}
+                      </span>
                       <input
                         type="number"
                         step={50}
@@ -993,6 +1070,26 @@ export function ManualSyncWorkspace(props: ManualSyncWorkspaceProps) {
               </button>
             </div>
 
+            {/* Shift selected & all following lines */}
+            {props.onOffsetFromSelectedMs && (
+              <div className="space-y-1 pt-1 border-t border-[#303442]">
+                <span className="text-[9px] text-[#A1A1AA] block">Shift this & following lines</span>
+                <div className="grid grid-cols-4 gap-1">
+                  {[-1000, -250, 250, 1000].map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      disabled={!selectedLine}
+                      onClick={() => props.onOffsetFromSelectedMs?.(d)}
+                      className="h-6 rounded bg-[#222632] hover:bg-[#292D3B] border border-[#303442] font-mono text-[9px] text-[#F8FAFC] disabled:opacity-40 cursor-pointer"
+                    >
+                      {d > 0 ? `+${d / 1000}s` : `${d / 1000}s`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Global Shift */}
             <div className="flex items-center gap-1">
               <span className="text-[#A1A1AA] shrink-0">All ms</span>
@@ -1075,11 +1172,11 @@ export function ManualSyncWorkspace(props: ManualSyncWorkspaceProps) {
               </div>
             ) : (
               <div className="flex items-center justify-between text-[9px] text-[#A1A1AA] pt-1 border-t border-[#303442]">
-                <span>Space Play · Enter Sync · ↑↓ Line</span>
+                <span>Space Play · Enter Stamp · E End · Z Back</span>
                 <button
                   type="button"
                   onClick={() => setConfirmResetAll(true)}
-                  className="text-[#FB7185] hover:underline cursor-pointer"
+                  className="text-[#FB7185] hover:underline cursor-pointer shrink-0 ml-1"
                 >
                   Reset All
                 </button>

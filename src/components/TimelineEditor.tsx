@@ -121,11 +121,12 @@ export function TimelineEditor({
 
   const selectedClip = flatClips.find((c) => c.id === selectedLineId) ?? null;
 
-  // Draw crisp #34D399 waveform
+  // Draw crisp #34D399 waveform (cap backing store width so long/zoomed songs never turn blank)
   useEffect(() => {
     const c = waveCanvasRef.current;
     if (!c) return;
-    c.width = totalWidth;
+    const renderW = Math.min(12000, Math.max(800, totalWidth));
+    c.width = renderW;
     c.height = 38;
     const ctx = c.getContext("2d");
     if (!ctx) return;
@@ -134,13 +135,28 @@ export function TimelineEditor({
 
     ctx.fillStyle = trackStates.audio.visible ? "#34D399" : "#303442";
     const mid = c.height / 2;
-    const barStep = Math.max(2, totalWidth / waveformPeaks.length);
+    const barStep = Math.max(2, renderW / waveformPeaks.length);
     for (let i = 0; i < waveformPeaks.length; i++) {
-      const x = (i / waveformPeaks.length) * totalWidth;
+      const x = (i / waveformPeaks.length) * renderW;
       const amp = Math.max(1.5, waveformPeaks[i] * (c.height * 0.44));
       ctx.fillRect(x, mid - amp, Math.max(1, barStep * 0.65), amp * 2);
     }
   }, [waveformPeaks, totalWidth, trackStates.audio.visible]);
+
+  // Auto-follow the playhead horizontally so the progress bar never scrolls out of sight
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller || dragClipRef.current) return;
+    const playX = msToPx(currentTimeMs);
+    const viewW = scroller.clientWidth;
+    if (viewW <= 0) return;
+    const leftEdge = scroller.scrollLeft;
+    const rightEdge = leftEdge + viewW;
+    if (playX > rightEdge - 48 || playX < leftEdge + 24) {
+      scroller.scrollLeft = Math.max(0, playX - viewW * 0.25);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentTimeMs, totalWidth]);
 
   const snapMs = (target: number, ignoreId: string): number => {
     if (!snapEnabled) return Math.round(target);
@@ -357,13 +373,18 @@ export function TimelineEditor({
             {/* Time Ruler */}
             <div
               onClick={handleRulerSeek}
-              className="h-5 border-b border-[#303442] bg-[#141720] relative cursor-pointer"
+              className="h-5 border-b border-[#303442] bg-[#141720] relative cursor-pointer overflow-hidden"
             >
+              {/* Played progress tint across the ruler */}
+              <div
+                style={{ width: Math.max(0, Math.min(totalWidth, msToPx(currentTimeMs))) }}
+                className="absolute inset-y-0 left-0 bg-[#FB7185]/22 border-r border-[#FB7185]/60 pointer-events-none"
+              />
               {ticks.map((ms) => (
                 <div
                   key={ms}
                   style={{ left: msToPx(ms) }}
-                  className="absolute top-0 bottom-0 border-l border-[#303442] pl-1 text-[9px] font-mono text-[#A1A1AA] leading-5"
+                  className="absolute top-0 bottom-0 border-l border-[#303442] pl-1 text-[9px] font-mono text-[#A1A1AA] leading-5 pointer-events-none"
                 >
                   {formatRulerMs(ms)}
                 </div>
@@ -434,18 +455,23 @@ export function TimelineEditor({
             {/* Lyrics Track */}
             <div className="h-9 border-b border-[#303442]/60 relative">
               {style.showInterlude &&
-                interludeGaps.map((g, i) => (
-                  <div
-                    key={`gap_${i}`}
-                    style={{
-                      left: msToPx(g.startMs),
-                      width: Math.max(10, msToPx(g.endMs - g.startMs)),
-                    }}
-                    className="absolute top-1.5 bottom-1.5 rounded border border-dashed border-[#A1A1AA]/40 bg-[#222632]/50 text-[8px] font-mono text-[#A1A1AA] flex items-center justify-center overflow-hidden"
-                  >
-                    Interlude
-                  </div>
-                ))}
+                interludeGaps.map((g, i) => {
+                  const durSec = ((g.endMs - g.startMs) / 1000).toFixed(1);
+                  const pxW = Math.max(12, msToPx(g.endMs - g.startMs));
+                  return (
+                    <div
+                      key={`gap_${i}`}
+                      title={`Instrumental Interlude (${durSec}s)`}
+                      style={{
+                        left: msToPx(g.startMs),
+                        width: pxW,
+                      }}
+                      className="absolute top-1 bottom-1 rounded border border-dashed border-[#34D399]/65 bg-[#34D399]/16 text-[8.5px] font-mono font-semibold text-[#6EE7B7] flex items-center justify-center overflow-hidden px-1 pointer-events-none"
+                    >
+                      {pxW >= 78 ? `Interlude · ${durSec}s` : pxW >= 42 ? "Interlude" : "♪"}
+                    </div>
+                  );
+                })}
 
               {flatClips.map((clip) => {
                 const selected = clip.id === selectedLineId;
@@ -541,10 +567,10 @@ export function TimelineEditor({
 
             {/* Playhead #FB7185 */}
             <div
-              style={{ left: msToPx(currentTimeMs) }}
-              className="absolute top-0 bottom-0 w-px bg-[#FB7185] pointer-events-none z-20"
+              style={{ left: Math.max(0, Math.min(totalWidth - 2, msToPx(currentTimeMs))) }}
+              className="absolute top-0 bottom-0 w-[2px] bg-[#FB7185] pointer-events-none z-30 shadow-[0_0_6px_rgba(251,113,133,0.65)]"
             >
-              <div className="w-2.5 h-2.5 -ml-[4.5px] bg-[#FB7185] rotate-45 -mt-1 rounded-[1px]" />
+              <div className="w-2.5 h-2.5 -ml-[4px] bg-[#FB7185] rotate-45 -mt-1 rounded-[1px]" />
             </div>
           </div>
         </div>

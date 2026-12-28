@@ -263,6 +263,41 @@ function applyEasing(t: number, mode: LyricStyle["animationEasing"]): number {
   return easeInOutCubic(c);
 }
 
+type LetterSpacingContext = CanvasRenderingContext2D & { letterSpacing?: string };
+
+function supportsNativeLetterSpacing(ctx: CanvasRenderingContext2D): boolean {
+  return "letterSpacing" in ctx;
+}
+
+function setCanvasLetterSpacing(ctx: CanvasRenderingContext2D, spacingPx: number): void {
+  if (!supportsNativeLetterSpacing(ctx)) return;
+  const val = Math.abs(spacingPx) < 0.01 ? "0px" : `${spacingPx.toFixed(2)}px`;
+  (ctx as LetterSpacingContext).letterSpacing = val;
+}
+
+function splitGraphemes(text: string): string[] {
+  if (typeof Intl !== "undefined" && "Segmenter" in Intl) {
+    const seg = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+    return Array.from(seg.segment(text), (s) => s.segment);
+  }
+  return Array.from(text);
+}
+
+function measureTextFallbackWithSpacing(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  spacingPx: number
+): number {
+  if (!text) return 0;
+  if (Math.abs(spacingPx) < 0.05) return ctx.measureText(text).width;
+  const parts = splitGraphemes(text);
+  let w = 0;
+  for (let i = 0; i < parts.length; i++) {
+    w += ctx.measureText(parts[i]).width + (i < parts.length - 1 ? spacingPx : 0);
+  }
+  return w;
+}
+
 function wrapLyricLine(
   ctx: CanvasRenderingContext2D,
   line: LyricLine,
@@ -284,31 +319,60 @@ function wrapLyricLine(
 
   if (tokens.length === 0) return [];
 
-  const measureToken = (str: string) =>
-    ctx.measureText(str).width + Math.max(0, str.length - 1) * extraLetterSpacing;
-  const spaceW = ctx.measureText(" ").width + extraLetterSpacing;
+  const nativeSpacing = supportsNativeLetterSpacing(ctx);
+  if (nativeSpacing) {
+    setCanvasLetterSpacing(ctx, extraLetterSpacing);
+  }
 
-  const rows: WrappedLine[] = [];
-  let current: WrappedLine = { text: "", words: [], totalWidth: 0 };
+  const measureFull = (str: string) =>
+    nativeSpacing
+      ? ctx.measureText(str).width
+      : measureTextFallbackWithSpacing(ctx, str, extraLetterSpacing);
+
+  // Pack tokens into wrapped rows first, then compute exact prefix-based word offsets
+  // so multi-word highlighting matches browser shaping (including Devanagari & negative tracking) 1:1.
+  const packedRows: Array<typeof tokens> = [];
+  let curTokens: typeof tokens = [];
+  let curText = "";
 
   for (const tok of tokens) {
-    const w = measureToken(tok.text);
-    const candidateW = current.words.length === 0 ? w : current.totalWidth + spaceW + w;
-    if (current.words.length > 0 && candidateW > maxWidth) {
-      rows.push(current);
-      current = {
-        text: tok.text,
-        words: [{ ...tok, xOffset: 0, width: w }],
-        totalWidth: w,
-      };
+    const candidateText = curTokens.length === 0 ? tok.text : `${curText} ${tok.text}`;
+    const candidateW = measureFull(candidateText);
+    if (curTokens.length > 0 && candidateW > maxWidth) {
+      packedRows.push(curTokens);
+      curTokens = [tok];
+      curText = tok.text;
     } else {
-      const xOffset = current.words.length === 0 ? 0 : current.totalWidth + spaceW;
-      current.words.push({ ...tok, xOffset, width: w });
-      current.totalWidth = xOffset + w;
-      current.text = current.words.map((x) => x.text).join(" ");
+      curTokens.push(tok);
+      curText = candidateText;
     }
   }
-  if (current.words.length > 0) rows.push(current);
+  if (curTokens.length > 0) packedRows.push(curTokens);
+
+  const rows: WrappedLine[] = packedRows.map((rowTokens) => {
+    const fullText = rowTokens.map((t) => t.text).join(" ");
+    const totalWidth = Math.max(0, measureFull(fullText));
+    const words: WrappedLine["words"] = [];
+    let prefix = "";
+
+    for (let i = 0; i < rowTokens.length; i++) {
+      const tok = rowTokens[i];
+      const beforeWord = i === 0 ? "" : `${prefix} `;
+      const withWord = `${beforeWord}${tok.text}`;
+      const xOffset = beforeWord ? measureFull(beforeWord) : 0;
+      const rightEdge = measureFull(withWord);
+      const width = Math.max(1, rightEdge - xOffset);
+      words.push({ ...tok, xOffset, width });
+      prefix = withWord;
+    }
+
+    return { text: fullText, words, totalWidth };
+  });
+
+  if (nativeSpacing) {
+    setCanvasLetterSpacing(ctx, 0);
+  }
+
   return rows;
 }
 
@@ -455,6 +519,30 @@ export interface ActiveSongSectionInfo {
   }>;
 }
 
+function getInterludeWindow(
+  endA: number,
+  startB: number,
+  minGapMs: number,
+  showCountdown: boolean,
+  preferredCountdownSec: number
+): { startMs: number; endMs: number; countdownMs: number } | null {
+  const gap = startB - endA;
+  if (gap < minGapMs) return null;
+  const enterDelay = Math.min(380, Math.max(120, gap * 0.08));
+  const fullCountdownMs = showCountdown
+    ? Math.max(5, Math.round(preferredCountdownSec || 5)) * 1000
+    : 0;
+  // Reserve full 5-to-1 countdown whenever gap allows; otherwise leave at least 1.6s for the Interlude card.
+  const maxCountdownForCard = Math.max(0, gap - enterDelay - 1600);
+  const countdownMs = showCountdown
+    ? Math.min(fullCountdownMs, maxCountdownForCard)
+    : 0;
+  const interludeStart = endA + enterDelay;
+  const interludeEnd = startB - countdownMs;
+  if (interludeEnd <= interludeStart + 400) return null;
+  return { startMs: interludeStart, endMs: interludeEnd, countdownMs };
+}
+
 export function getActiveSongSection(
   stanzas: LyricStanza[],
   timeMs: number,
@@ -549,17 +637,19 @@ export function getActiveSongSection(
     };
   }
 
-  // Check active interlude (ends in time for full 5-to-1 countdown)
+  // Check active interlude (matches Timeline threshold 1:1)
   if (style.showInterlude) {
-    const countdownMs = Math.max(5, Math.round(style.countdownSeconds || 5)) * 1000;
     for (let i = 0; i < stanzas.length - 1; i++) {
       const endA = getStanzaTiming(stanzas[i]).endMs;
       const startB = getStanzaTiming(stanzas[i + 1]).startMs;
-      if (
-        startB - endA >= Math.max(minGapMs, countdownMs + 1200) &&
-        timeMs > endA + 300 &&
-        timeMs < startB - countdownMs
-      ) {
+      const win = getInterludeWindow(
+        endA,
+        startB,
+        minGapMs,
+        style.showCountdown,
+        style.countdownSeconds
+      );
+      if (win && timeMs >= win.startMs && timeMs < win.endMs) {
         return {
           kind: "interlude",
           label: style.interludeLabel || "Interlude",
@@ -567,7 +657,7 @@ export function getActiveSongSection(
           accentColor: "#34D399",
           index: i + 1,
           total: stanzas.length,
-          progress: Math.max(0, Math.min(1, (timeMs - endA) / Math.max(1, startB - endA))),
+          progress: Math.max(0, Math.min(1, (timeMs - win.startMs) / Math.max(1, startB - win.startMs))),
           overallProgress,
           lineIndex: 0,
           lineTotal: 0,
@@ -679,17 +769,24 @@ function drawTextWithSpacing(
   spacing: number,
   stroke: boolean
 ) {
+  if (supportsNativeLetterSpacing(ctx)) {
+    setCanvasLetterSpacing(ctx, spacing);
+    if (stroke) ctx.strokeText(text, x, y);
+    else ctx.fillText(text, x, y);
+    return;
+  }
   if (Math.abs(spacing) < 0.05) {
     if (stroke) ctx.strokeText(text, x, y);
     else ctx.fillText(text, x, y);
     return;
   }
+  const parts = splitGraphemes(text);
   let cursor = x;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (stroke) ctx.strokeText(ch, cursor, y);
-    else ctx.fillText(ch, cursor, y);
-    cursor += ctx.measureText(ch).width + spacing;
+  for (let i = 0; i < parts.length; i++) {
+    const g = parts[i];
+    if (stroke) ctx.strokeText(g, cursor, y);
+    else ctx.fillText(g, cursor, y);
+    cursor += ctx.measureText(g).width + spacing;
   }
 }
 
@@ -1186,11 +1283,11 @@ export function renderKaraokeFrame(
   if (!inIntroCard && !inOutroCard && showLyrics) {
     const minGapMs = Math.max(2000, style.interludeThresholdSec * 1000);
     const effectiveCountdownSec = Math.max(5, Math.round(style.countdownSeconds || 5));
-    const countdownWindowMs = style.showCountdown ? effectiveCountdownSec * 1000 : 2800;
-    const interludeMinGapMs = Math.max(minGapMs, countdownWindowMs + 1200);
+    const countdownWindowMs = style.showCountdown ? effectiveCountdownSec * 1000 : 0;
     let activeInterlude: {
       startMs: number;
       endMs: number;
+      exitMs: number;
       nextStanza: LyricStanza | null;
     } | null = null;
 
@@ -1198,24 +1295,36 @@ export function renderKaraokeFrame(
       for (let i = 0; i < stanzas.length - 1; i++) {
         const endA = getStanzaTiming(stanzas[i]).endMs;
         const startB = getStanzaTiming(stanzas[i + 1]).startMs;
-        const gap = startB - endA;
-        if (gap >= interludeMinGapMs && timeMs >= endA + 420 && timeMs < startB - countdownWindowMs) {
-          activeInterlude = { startMs: endA + 420, endMs: startB, nextStanza: stanzas[i + 1] };
+        const win = getInterludeWindow(
+          endA,
+          startB,
+          minGapMs,
+          style.showCountdown,
+          effectiveCountdownSec
+        );
+        if (win && timeMs >= win.startMs && timeMs < win.endMs) {
+          activeInterlude = {
+            startMs: win.startMs,
+            endMs: startB,
+            exitMs: win.endMs,
+            nextStanza: stanzas[i + 1],
+          };
           break;
         }
       }
     }
 
     if (activeInterlude) {
-      const { startMs, endMs, nextStanza } = activeInterlude;
+      const { startMs, endMs, exitMs, nextStanza } = activeInterlude;
       const totalGap = Math.max(1000, endMs - startMs);
       const progress = Math.max(0, Math.min(1, (timeMs - startMs) / totalGap));
       const remainingSec = Math.max(0, (endMs - timeMs) / 1000);
-      const fadeIn = Math.min(1, (timeMs - startMs) / 480);
-      const fadeOutStart = endMs - countdownWindowMs - 650;
+      const fadeIn = Math.min(1, (timeMs - startMs) / 420);
+      const fadeOutDur = Math.min(550, Math.max(220, (exitMs - startMs) * 0.25));
+      const fadeOutStart = exitMs - fadeOutDur;
       const fadeOut =
         timeMs > fadeOutStart
-          ? Math.max(0, (endMs - countdownWindowMs - timeMs) / 650)
+          ? Math.max(0, (exitMs - timeMs) / fadeOutDur)
           : 1;
       const alpha = Math.max(0, Math.min(1, fadeIn * fadeOut));
       const nextResolved = nextStanza ? resolveStanzaStyle(nextStanza, style) : null;
@@ -1306,7 +1415,7 @@ export function renderKaraokeFrame(
           });
         } else {
           const gap = Math.max(0, st.startMs - prevSeg.endMs);
-          if (style.showInterlude && gap >= interludeMinGapMs) {
+          if (style.showInterlude && gap >= minGapMs) {
             segments.push({
               stanzas: [{ stanza: s, stanzaIdx: i }],
               startMs: st.startMs,
@@ -1564,6 +1673,7 @@ export function renderKaraokeFrame(
               ? style.fontWeight
               : Math.max(400, style.fontWeight - (isNextLine || isSungLine ? 0 : 100));
             ctx.font = `${weight} ${fSize}px "${resolved.fontFamily}", "Inter", sans-serif`;
+            setCanvasLetterSpacing(ctx, letterSpacingPx);
             ctx.textBaseline = "middle";
             ctx.textAlign = "left";
 

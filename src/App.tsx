@@ -1271,14 +1271,28 @@ export default function App() {
         if (!songTitle) setSongTitle(cleanName || "Untitled Track");
         if (projectName === "Untitled Project") setProjectName(cleanName || "Untitled Project");
 
-        // Keep small compressed files as-is; otherwise downsample to compact mono WAV (<3 MB) for proxy reliability
-        if (file.size <= 2.5 * 1024 * 1024) {
+        // Preserve full-quality compressed audio (MP3/M4A/OGG/AAC/WebM/FLAC) up to 7 MB for crisp AI sync;
+        // otherwise encode a crisp mono WAV (up to 6 MB, typically 10–16 kHz) instead of muffled 6 kHz.
+        const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+        const extMimeMap: Record<string, string> = {
+          mp3: "audio/mp3",
+          m4a: "audio/mp4",
+          mp4: "audio/mp4",
+          ogg: "audio/ogg",
+          aac: "audio/aac",
+          webm: "audio/webm",
+          flac: "audio/flac",
+          wav: "audio/wav",
+        };
+        const resolvedMime = file.type || extMimeMap[ext] || "audio/mp3";
+        const isCompressed = resolvedMime !== "audio/wav" && resolvedMime !== "audio/x-wav";
+        if ((isCompressed && file.size <= 7 * 1024 * 1024) || file.size <= 5 * 1024 * 1024) {
           setAudioFileBlob({
             base64: arrayBufferToBase64(rawBytes),
-            mimeType: file.type || "audio/mp3",
+            mimeType: resolvedMime === "audio/mpeg" ? "audio/mp3" : resolvedMime,
           });
         } else {
-          const compactBlob = await encodeAiSyncWavBlob(decoded, 3_000_000);
+          const compactBlob = await encodeAiSyncWavBlob(decoded, 6_000_000);
           const compactBytes = await compactBlob.arrayBuffer();
           setAudioFileBlob({
             base64: arrayBufferToBase64(compactBytes),
@@ -1595,6 +1609,9 @@ export default function App() {
               words?: Array<{ text: string; startMs: number; endMs: number }>;
             }>;
           }>;
+          syncedLines?: number;
+          anchoredLines?: number;
+          totalInputLines?: number;
         }>(resp, "AI Sync");
         pushUndo();
 
@@ -1632,56 +1649,81 @@ export default function App() {
         const usedExisting = new Set<string>();
         let globalIdx = 0;
 
-        const mapped: LyricStanza[] = data.stanzas.map((s) => ({
-          id: uid("stanza"),
-          label: s.label,
-          singerRole: "duet",
-          lines: s.lines.map((l) => {
-            const norm = normalizeLyricMatch(l.text);
-            const prevMatch =
-              existingFlat.find(
-                (ex) => !usedExisting.has(ex.id) && normalizeLyricMatch(ex.text) === norm
-              ) ?? existingFlat[globalIdx];
-            globalIdx += 1;
+        const mapped: LyricStanza[] = data.stanzas.map((s, sIdx) => {
+          const prevStanza = stanzas[sIdx];
+          return {
+            id: uid("stanza"),
+            label: s.label,
+            singerRole: prevStanza?.singerRole ?? "duet",
+            ...(prevStanza?.activeColor ? { activeColor: prevStanza.activeColor } : {}),
+            ...(prevStanza?.inactiveColor ? { inactiveColor: prevStanza.inactiveColor } : {}),
+            ...(prevStanza?.fontFamily ? { fontFamily: prevStanza.fontFamily } : {}),
+            lines: s.lines.map((l) => {
+              const norm = normalizeLyricMatch(l.text);
+              const prevMatch =
+                existingFlat.find(
+                  (ex) => !usedExisting.has(ex.id) && normalizeLyricMatch(ex.text) === norm
+                ) ?? existingFlat[globalIdx];
+              globalIdx += 1;
 
-            if (preserveManualOnAi && prevMatch && prevMatch.syncStatus === "manual") {
-              usedExisting.add(prevMatch.id);
+              const preservedStyle = prevMatch
+                ? {
+                    ...(prevMatch.singerRole ? { singerRole: prevMatch.singerRole } : {}),
+                    ...(prevMatch.activeColor ? { activeColor: prevMatch.activeColor } : {}),
+                    ...(prevMatch.inactiveColor ? { inactiveColor: prevMatch.inactiveColor } : {}),
+                    ...(prevMatch.fontFamily ? { fontFamily: prevMatch.fontFamily } : {}),
+                  }
+                : {};
+
+              if (preserveManualOnAi && prevMatch && prevMatch.syncStatus === "manual") {
+                usedExisting.add(prevMatch.id);
+                return {
+                  id: prevMatch.id,
+                  text: l.text,
+                  startMs: prevMatch.startMs,
+                  endMs: prevMatch.endMs,
+                  words: prevMatch.words,
+                  timingPrecision: prevMatch.timingPrecision,
+                  syncStatus: "manual" as const,
+                  ...preservedStyle,
+                };
+              }
+
+              const hasWords = Array.isArray(l.words) && l.words.length > 0;
               return {
-                id: prevMatch.id,
+                id: uid("line"),
                 text: l.text,
-                startMs: prevMatch.startMs,
-                endMs: prevMatch.endMs,
-                words: prevMatch.words,
-                timingPrecision: prevMatch.timingPrecision,
-                syncStatus: "manual" as const,
+                startMs: l.startMs,
+                endMs: l.endMs,
+                words: hasWords
+                  ? l.words!.map((w) => ({ ...w, syncStatus: "ai" as const }))
+                  : buildWordsForLine(l.text, l.startMs, l.endMs),
+                timingPrecision: hasWords ? ("word" as const) : ("line" as const),
+                syncStatus: "ai" as const,
+                ...preservedStyle,
               };
-            }
-
-            const hasWords = Array.isArray(l.words) && l.words.length > 0;
-            return {
-              id: uid("line"),
-              text: l.text,
-              startMs: l.startMs,
-              endMs: l.endMs,
-              words: hasWords
-                ? l.words!.map((w) => ({ ...w, syncStatus: "ai" as const }))
-                : buildWordsForLine(l.text, l.startMs, l.endMs),
-              timingPrecision: hasWords ? ("word" as const) : ("line" as const),
-              syncStatus: "ai" as const,
-            };
-          }),
-        }));
+            }),
+          };
+        });
         const preservedCount = mapped.reduce(
           (acc, s) => acc + s.lines.filter((l) => l.syncStatus === "manual").length,
           0
         );
         setStanzas(mapped);
         setSelectedLineId(mapped[0]?.lines[0]?.id ?? null);
+        const totalLines =
+          data.totalInputLines ?? mapped.reduce((acc, s) => acc + s.lines.length, 0);
+        const alignedLines = data.anchoredLines ?? data.syncedLines ?? totalLines;
+        const estimatedCount = Math.max(0, totalLines - alignedLines);
+        const countSummary =
+          estimatedCount > 0
+            ? `${alignedLines}/${totalLines} lines matched, ${estimatedCount} estimated`
+            : `${totalLines}/${totalLines} lines aligned`;
         showNotice(
           "success",
           preservedCount > 0
-            ? `AI Sync complete (${preservedCount} manual timestamp${preservedCount === 1 ? "" : "s"} preserved).`
-            : "Lyrics synchronized with AI timing."
+            ? `AI Sync complete (${countSummary} · ${preservedCount} manual kept).`
+            : `AI Sync complete (${countSummary}).`
         );
       } catch (err) {
         showNotice("error", err instanceof Error ? err.message : "AI sync failed.");
@@ -1950,11 +1992,16 @@ export default function App() {
         }
       }
     } else {
+      // Only reuse an existing end timestamp if it is reasonably close to the new tap;
+      // otherwise tapping over a badly placed AI timestamp would stretch the line across the song.
+      const reuseExistingEnd =
+        getLineSyncStatus(target) !== "unsynced" &&
+        target.endMs > nowMs + 400 &&
+        target.endMs - nowMs <= 10000 &&
+        Math.abs(target.startMs - nowMs) <= 8000;
       const estEnd = Math.min(
         durationMs || nowMs + 3200,
-        target.endMs > nowMs + 400 && getLineSyncStatus(target) !== "unsynced"
-          ? target.endMs
-          : nowMs + 3200
+        reuseExistingEnd ? target.endMs : nowMs + 3200
       );
       setStanzas((prev) =>
         prev.map((s) => ({
@@ -2003,6 +2050,57 @@ export default function App() {
     pushUndo,
     pausePlayback,
   ]);
+
+  const handleEndCurrentLine = useCallback(() => {
+    if (!hasAudio || flatLines.length === 0) return;
+    const nowMs = Math.max(0, Math.min(durationMs || 999999, Math.round(currentTimeMsRef.current)));
+    const idx = flatLines.findIndex((l) => l.id === selectedLineId);
+    const activeIdx = idx >= 0 ? idx : 0;
+    const current = flatLines[activeIdx];
+    const prev = activeIdx > 0 ? flatLines[activeIdx - 1] : null;
+    // When auto-advance moved to the next (unsynced or later) line, E closes the previous line for interludes.
+    const usePrev =
+      prev &&
+      getLineSyncStatus(prev) !== "unsynced" &&
+      nowMs > prev.startMs + 250 &&
+      (!current || getLineSyncStatus(current) === "unsynced" || current.startMs > nowMs - 100);
+    const target = usePrev ? prev : current;
+    if (!target || nowMs <= target.startMs + 200) {
+      showNotice("info", "Play past the line's start time before marking its end.");
+      return;
+    }
+    pushUndo();
+    setStanzas((prevStanzas) =>
+      prevStanzas.map((s) => ({
+        ...s,
+        lines: s.lines.map((l) =>
+          l.id === target.id
+            ? {
+                ...rescaleLineWords(l, l.startMs, Math.min(durationMs || nowMs, nowMs)),
+                syncStatus: "manual" as const,
+              }
+            : l
+        ),
+      }))
+    );
+    showNotice("success", `Marked end at ${(nowMs / 1000).toFixed(1)}s — interlude gap preserved.`);
+  }, [hasAudio, durationMs, flatLines, selectedLineId, pushUndo, showNotice]);
+
+  const handleStepBackRetap = useCallback(() => {
+    if (flatLines.length === 0) return;
+    const idx = flatLines.findIndex((l) => l.id === selectedLineId);
+    const targetIdx = idx > 0 ? idx - 1 : 0;
+    const target = flatLines[targetIdx];
+    setSelectedLineId(target.id);
+    setSelectedWordIndex(0);
+    if (hasAudio) {
+      const targetMs =
+        getLineSyncStatus(target) !== "unsynced" && target.startMs > 0
+          ? Math.max(0, target.startMs - 1500)
+          : Math.max(0, currentTimeMsRef.current - 2000);
+      handleSeekMs(targetMs);
+    }
+  }, [flatLines, selectedLineId, hasAudio, handleSeekMs]);
 
   const handleNudgeSelected = useCallback(
     (deltaMs: number) => {
@@ -2224,6 +2322,33 @@ export default function App() {
       );
     },
     [pushUndo]
+  );
+
+  const handleOffsetFromSelectedMs = useCallback(
+    (offsetMs: number) => {
+      if (!selectedLineId) return;
+      const startIdx = flatLines.findIndex((l) => l.id === selectedLineId);
+      if (startIdx < 0) return;
+      const targetIds = new Set(flatLines.slice(startIdx).map((l) => l.id));
+      const maxEnd = durationMs || 999999;
+      pushUndo();
+      setStanzas((prev) =>
+        prev.map((s) => ({
+          ...s,
+          lines: s.lines.map((l) => {
+            if (!targetIds.has(l.id)) return l;
+            if (getLineSyncStatus(l) === "unsynced") return l;
+            const ns = Math.max(0, Math.min(maxEnd - 250, l.startMs + offsetMs));
+            const ne = Math.max(ns + 250, Math.min(maxEnd, l.endMs + offsetMs));
+            return {
+              ...rescaleLineWords(l, ns, ne),
+              syncStatus: "manual" as const,
+            };
+          }),
+        }))
+      );
+    },
+    [selectedLineId, flatLines, durationMs, pushUndo]
   );
 
   const handleDuplicateSelectedLine = useCallback(() => {
@@ -2453,7 +2578,7 @@ export default function App() {
       } else if (mod && e.key.toLowerCase() === "d") {
         e.preventDefault();
         handleDuplicateSelectedLine();
-      } else if (e.key === "Delete" || e.key === "Backspace") {
+      } else if (e.key === "Delete" || (e.key === "Backspace" && syncMode !== "manual")) {
         if (selectedElement === "overlay" && selectedOverlayId) {
           pushUndo();
           setOverlays((prev) => prev.filter((o) => o.id !== selectedOverlayId));
@@ -2467,6 +2592,12 @@ export default function App() {
       } else if (e.key === "Enter" && syncMode === "manual") {
         e.preventDefault();
         handleStampCurrent();
+      } else if (!mod && (e.key === "e" || e.key === "E") && syncMode === "manual") {
+        e.preventDefault();
+        handleEndCurrentLine();
+      } else if (!mod && (e.key === "z" || e.key === "Z") && syncMode === "manual") {
+        e.preventDefault();
+        handleStepBackRetap();
       } else if (e.code === "ArrowUp" && syncMode === "manual" && flatLines.length > 0) {
         e.preventDefault();
         const idx = flatLines.findIndex((l) => l.id === selectedLineId);
@@ -2532,6 +2663,8 @@ export default function App() {
     handleDeleteLine,
     handleTogglePlay,
     handleStampCurrent,
+    handleEndCurrentLine,
+    handleStepBackRetap,
     handleTapStamp,
     handleSeekMs,
     pushUndo,
@@ -3126,6 +3259,8 @@ export default function App() {
           onTogglePlay={handleTogglePlay}
           onSeekMs={handleSeekMs}
           onStampCurrent={handleStampCurrent}
+          onEndCurrentLine={handleEndCurrentLine}
+          onStepBackRetap={handleStepBackRetap}
           onUpdateLineText={(lineId, text) => {
             pushUndo();
             setStanzas((prev) =>
@@ -3151,6 +3286,7 @@ export default function App() {
           onResetAllTimestamps={handleResetAllTimestamps}
           onDeleteLine={handleDeleteLine}
           onGlobalOffsetMs={handleGlobalOffsetMs}
+          onOffsetFromSelectedMs={handleOffsetFromSelectedMs}
           onRunAiSync={(onlySelected) => void handleAiSyncLyrics(Boolean(onlySelected))}
           isAiSyncing={isSyncing}
           canUndo={historyPast.length > 0}

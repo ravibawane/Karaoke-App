@@ -413,8 +413,12 @@ export function PropertiesInspector({
                     className="w-full mt-1.5"
                   />
                 </label>
-                <label className="text-[10px] text-[#A1A1AA]">
-                  Tracking ({style.letterSpacing}px)
+                <label
+                  className="text-[10px] text-[#A1A1AA]"
+                  onDoubleClick={() => onStyleChange({ letterSpacing: 0 })}
+                  title="Double-click to reset tracking to 0.0px"
+                >
+                  Tracking ({Number(style.letterSpacing || 0).toFixed(1)}px)
                   <input
                     type="range"
                     min={-2}

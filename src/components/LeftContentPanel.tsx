@@ -686,15 +686,31 @@ export function LeftContentPanel(props: LeftContentPanelProps) {
                 <div className="grid grid-cols-2 gap-1 p-0.5 rounded-md bg-[#222632] border border-[#303442]">
                   <button
                     type="button"
-                    onClick={() => props.onSyncModeChange?.("ai")}
-                    className={`h-7 px-2 rounded text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                    disabled={props.isSyncing}
+                    onClick={() => {
+                      if ((props.syncMode ?? "ai") !== "ai") {
+                        props.onSyncModeChange?.("ai");
+                      } else {
+                        props.onAiSyncLyrics();
+                      }
+                    }}
+                    title={
                       (props.syncMode ?? "ai") === "ai"
-                        ? "bg-[#8B5CF6] text-white"
+                        ? "Synchronize lyrics to audio with AI"
+                        : "Switch to AI Sync mode"
+                    }
+                    className={`h-7 px-2 rounded text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer disabled:opacity-60 ${
+                      (props.syncMode ?? "ai") === "ai"
+                        ? "bg-[#8B5CF6] hover:bg-[#7C3AED] text-white"
                         : "text-[#A1A1AA] hover:text-[#F8FAFC]"
                     }`}
                   >
-                    <Sparkles className="w-3 h-3" />
-                    AI Sync Lyrics
+                    {props.isSyncing ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3 h-3" />
+                    )}
+                    {props.isSyncing ? "Syncing..." : "AI Sync Lyrics"}
                   </button>
                   <button
                     type="button"
@@ -984,12 +1000,20 @@ export function LeftContentPanel(props: LeftContentPanelProps) {
                 )}
                 <button
                   type="button"
-                  disabled={props.isSyncing || !props.hasAudio || !props.rawLyrics.trim()}
+                  disabled={
+                    props.isSyncing ||
+                    !props.hasAudio ||
+                    (!props.rawLyrics.trim() && props.stanzas.length === 0)
+                  }
                   onClick={props.onAiSyncLyrics}
                   className="w-full h-8 rounded-md bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-40 text-xs font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer"
                 >
-                  {props.isSyncing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                  AI Sync Lyrics
+                  {props.isSyncing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  {props.isSyncing ? "Syncing lyrics..." : "AI Sync Lyrics"}
                 </button>
               </div>
             ) : (

@@ -1119,6 +1119,7 @@ export function StemStudioModal({
 
       {/* Stem Lanes Body */}
       <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden relative bg-[#0B0D12]">
+        <div className="relative min-h-full">
         {/* Interactive transparent overlay covering waveform area for seeking/looping + continuous white playhead */}
         <div
           ref={laneAreaRef}
@@ -1253,6 +1254,7 @@ export function StemStudioModal({
         {renderStemRow("bass")}
         {renderStemRow("drums")}
         {renderStemRow("other")}
+        </div>
       </div>
 
       {/* Bottom Transport & Apply Bar */}
